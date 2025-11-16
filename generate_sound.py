@@ -64,7 +64,16 @@ try:
 except Exception:
     OLLAMA_AVAILABLE = False
 
-# pyttsx3 TTS
+# Coqui TTS (preferred for natural voice)
+try:
+    from TTS.api import TTS as CoquiTTS
+    COQUI_TTS = True
+    log("Coqui TTS available")
+except Exception as e:
+    COQUI_TTS = False
+    log(f"Coqui TTS not available: {e}")
+
+# pyttsx3 TTS (fallback)
 try:
     import pyttsx3
     PYTTSX3 = True
@@ -334,35 +343,56 @@ def sonify_model_response(resp_text):
     log(f"MODEL_SONIFY tokens={n} parts={parts} dur={dur:.1f}")
 
 # -------------------------
-# TTS: pyttsx3 -> wav -> SfPlayer -> effects
-# Use save_to_file so we can route through pyo.
+# TTS: Coqui (preferred) or pyttsx3 -> wav -> SfPlayer -> effects
 # -------------------------
+
+# Global Coqui model (lazy init)
+_coqui_model = None
+
+def get_coqui_model():
+    global _coqui_model
+    if _coqui_model is None and COQUI_TTS:
+        try:
+            # Use a fast multilingual model; adjust as needed
+            _coqui_model = CoquiTTS(model_name="tts_models/en/ljspeech/tacotron2-DDC", progress_bar=False, gpu=False)
+            log("Coqui model loaded: tts_models/en/ljspeech/tacotron2-DDC")
+        except Exception as e:
+            log(f"Coqui model load failed: {e}")
+    return _coqui_model
+
 def synthesize_tts_to_wav(text, filename, rate=150, voice_idx=None):
-    # create pyttsx3 engine locally (thread-safe if per-call)
-    try:
-        engine = pyttsx3.init()
-    except Exception as e:
-        log(f"pyttsx3 init failed: {e}")
-        return False
-    try:
-        # adjust properties
+    # Try Coqui first (more natural)
+    if COQUI_TTS:
         try:
-            engine.setProperty('rate', rate)
-            if voice_idx is not None:
-                engine.setProperty('voice', voice_idx)
-        except Exception:
-            pass
-        engine.save_to_file(text, filename)
-        engine.runAndWait()   # blocks until wav is written
-        return True
-    except Exception as e:
-        log(f"TTS synth failed: {e}")
-        return False
-    finally:
+            model = get_coqui_model()
+            if model:
+                model.tts_to_file(text=text, file_path=filename)
+                log(f"Coqui TTS: '{text[:40]}...'")
+                return True
+        except Exception as e:
+            log(f"Coqui TTS failed: {e}, falling back to pyttsx3")
+    
+    # Fallback to pyttsx3
+    if PYTTSX3:
         try:
+            engine = pyttsx3.init()
+            try:
+                engine.setProperty('rate', rate)
+                if voice_idx is not None:
+                    engine.setProperty('voice', voice_idx)
+            except Exception:
+                pass
+            engine.save_to_file(text, filename)
+            engine.runAndWait()
             engine.stop()
-        except Exception:
-            pass
+            log(f"pyttsx3 TTS: '{text[:40]}...'")
+            return True
+        except Exception as e:
+            log(f"pyttsx3 TTS failed: {e}")
+            return False
+    
+    log("No TTS engine available")
+    return False
 
 def play_tts_wav_via_pyo(filepath, route_through_fx=True, pitch_shift_cents=0):
     # Play the WAV through pyo SfPlayer and apply small effects; controlled by VOICE_MUL
@@ -479,10 +509,10 @@ def semantic_sonify(text):
     tempo_scale = 1.4 if speed == "fast" else (0.6 if speed == "slow" else 1.0)
     micro = info.get("micro", False)
 
-    # We will TTS after analysis finishes
-    tts_should_route = False
-    if PYTTSX3 and random.random() < 0.28:
-        tts_should_route = True  # occasionally route voice through FX
+    # Speak the user input immediately (Coqui or pyttsx3) so voice is heard during processing
+    tts_should_route = True  # always route through FX for richer sound
+    if COQUI_TTS or PYTTSX3:
+        threading.Thread(target=tts_worker_then_play, args=(text, tts_should_route), daemon=True).start()
 
     tokens = re.findall(r"[A-Za-z0-9']+|[.,;:!?()\\-]", text)
     for tok in tokens:
@@ -507,27 +537,26 @@ def semantic_sonify(text):
         build_and_play_chord(tok, color=info.get("color","neutral"), octave_hint=(1 if info.get("octave")=="high" else (-1 if info.get("octave")=="low" else 0)), micro=micro, tempo_scale=tempo_scale)
         time.sleep(0.12)
 
-    # after generating the word sounds, optionally speak the text (TTS) with effects
-    if PYTTSX3:
-        # speak in background thread: synthesize then play through pyo
-        t = threading.Thread(target=tts_worker_then_play, args=(text, tts_should_route), daemon=True)
-        t.start()
-
-    # if Ollama available, also sonify model response
+    # if Ollama available, also sonify model response and speak it
     if OLLAMA_AVAILABLE:
         try:
+            log("Ollama: generating response...")
             resp = ollama.chat(model="tinyllama:latest", messages=[{"role":"user","content":text}])
             content = ""
             if hasattr(resp, "message") and hasattr(resp.message, "content"):
                 content = resp.message.content
             else:
                 content = str(resp)
-            # occasionally route model text via TTS too
-            if PYTTSX3 and random.random() < 0.14:
+            log(f"Ollama response: {content[:100]}...")
+            
+            # Speak the model response immediately (more likely to hear with Coqui)
+            if (COQUI_TTS or PYTTSX3) and random.random() < 0.6:  # increased probability
                 threading.Thread(target=tts_worker_then_play, args=(content, True), daemon=True).start()
+            
+            # Sonify model response as process layer
             sonify_model_response(content)
         except Exception as e:
-            log(f"Ollama error at end: {e}")
+            log(f"Ollama error: {e}")
 
 # -------------------------
 # Pygame UI: big window + ball + sliders + text input box

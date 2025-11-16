@@ -55,7 +55,7 @@ move_one() {
   if [[ -e "$dst" ]]; then
     # avoid overwrite; add timestamp
     dst="$DEST_DIR/$(date +%Y%m%d_%H%M%S)_$base"
-  end
+  fi
   if [[ $APPLY -eq 1 ]]; then
     mv -v -- "$src" "$dst"
   else
