@@ -1,0 +1,5 @@
+pygame
+pyttsx3
+psutil            # CPU meter (optional; UI shows CPU without it)
+pyo               # Audio engine (install requires system libs; see README)
+# ollama         # Optional: model-driven semantics; installed separately
