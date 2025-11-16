@@ -64,6 +64,21 @@ try:
 except Exception:
     OLLAMA_AVAILABLE = False
 
+# -------------------------
+# Logging helper (must be defined BEFORE imports that use it)
+# -------------------------
+LOGFILE = "sound_v20.log"
+def log(msg):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}")
+    try:
+        with open(LOGFILE, "a") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+log("Starting Semantic Dada Sonifier v20")
+
 # Coqui TTS (preferred for natural voice)
 try:
     from TTS.api import TTS as CoquiTTS
@@ -79,21 +94,6 @@ try:
     PYTTSX3 = True
 except Exception:
     PYTTSX3 = False
-
-# -------------------------
-# Logging helper
-# -------------------------
-LOGFILE = "sound_v20.log"
-def log(msg):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}")
-    try:
-        with open(LOGFILE, "a") as f:
-            f.write(f"[{ts}] {msg}\n")
-    except Exception:
-        pass
-
-log("Starting Semantic Dada Sonifier v20")
 
 # -------------------------
 # Boot pyo server (must be before creating audio objects)
