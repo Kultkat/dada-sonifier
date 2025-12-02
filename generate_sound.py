@@ -22,12 +22,15 @@ import re
 import threading
 import tempfile
 import subprocess
+import wave
+import contextlib
+import shutil
 from datetime import datetime
 
 # ensure virtualenv active; user should activate manually
 # import audio and gui libraries
 try:
-    from pyo import *
+    from pyo import Server, pa_list_devices, pa_get_default_output, SigTo, Sine, Biquad, Noise, Mix, SfPlayer, Pan, Delay, Freeverb, Fader, FM, SuperSaw, Blit
 except Exception as e:
     # Provide actionable instructions instead of a raw traceback
     print("pyo import failed:", e)
@@ -57,13 +60,6 @@ try:
 except Exception:
     PSUTIL = False
 
-# optional ollama
-try:
-    import ollama
-    OLLAMA_AVAILABLE = True
-except Exception:
-    OLLAMA_AVAILABLE = False
-
 # -------------------------
 # Logging helper (must be defined BEFORE imports that use it)
 # -------------------------
@@ -79,39 +75,96 @@ def log(msg):
 
 log("Starting Semantic Dada Sonifier v20")
 
-# Coqui TTS (preferred for natural voice)
+# optional ollama
 try:
-    from TTS.api import TTS as CoquiTTS
-    COQUI_TTS = True
-    log("Coqui TTS available")
+    import ollama
+    OLLAMA_AVAILABLE = True
+    log("✓ Ollama import successful - LLM features enabled")
 except Exception as e:
-    COQUI_TTS = False
-    log(f"Coqui TTS not available: {e}")
-
-# pyttsx3 TTS (fallback)
-try:
-    import pyttsx3
-    PYTTSX3 = True
-except Exception:
-    PYTTSX3 = False
+    OLLAMA_AVAILABLE = False
+    log(f"✗ Ollama import failed: {e} - LLM features disabled, using heuristics only")
+# TTS completely disabled to fix audio issues
+COQUI_TTS = False
+PYTTSX3 = False
+log("✗ TTS completely disabled (Coqui and pyttsx3) - audio-only mode")
+print("TTS disabled - audio-only mode", flush=True)
 
 # -------------------------
 # Boot pyo server (must be before creating audio objects)
 # -------------------------
 def boot_server_try():
-    # Try portaudio first; fallback to alsa
+    # Try multiple backends and output devices
+    # System is running PipeWire; enumerate PortAudio devices to aid selection.
+    s = None
     try:
-        s = Server(audio="portaudio", nchnls=2, duplex=0).boot()
-        log("Server booted with portaudio")
-    except Exception as e:
-        log(f"PortAudio boot failed: {e}; trying ALSA")
-        s = Server(audio="alsa", nchnls=2, duplex=0).boot()
-        log("Server booted with ALSA")
-    try:
-        s.start()
-        log("Server started")
-    except Exception as e:
-        log(f"Server.start() warning: {e}")
+        devs = pa_list_devices()
+        try:
+            default_idx = pa_get_default_output()
+        except Exception:
+            default_idx = None
+        log(f"PortAudio devices: {devs} (default_idx={default_idx})")
+    except Exception:
+        devs = []
+        default_idx = None
+    # Use PortAudio device 4 (sysdefault) for better PipeWire compatibility
+    portaudio_device = 4  # Changed from 13 (pulse) to 4 (sysdefault)
+    server_kwargs = {"sr": 48000, "buffersize": 2048}
+    attempts = [
+        ("portaudio", portaudio_device, 2),  # Force device 13, stereo
+        ("portaudio", portaudio_device, 1),  # Force device 13, mono
+        ("alsa", "default", 2),             # ALSA default stereo
+        ("alsa", "default", 1),             # ALSA default mono
+        ("offline", None, 2),                # Offline mode as last resort (no audio)
+    ]
+
+    for backend, device, nchnls in attempts:
+        try:
+            # Add sr and buffersize for better compatibility
+            s = Server(audio=backend, nchnls=nchnls, duplex=0, **server_kwargs)
+            # device: int for PortAudio index, or string for ALSA name
+            if backend == "portaudio":
+                try:
+                    s.setOutputDevice(portaudio_device)
+                    log(f"setOutputDevice({portaudio_device}) succeeded for portaudio")
+                except Exception as e:
+                    log(f"setOutputDevice({portaudio_device}) failed: {e}")
+            elif device is not None:
+                try:
+                    s.setOutputDevice(device)
+                except Exception as e:
+                    log(f"setOutputDevice({device}) failed: {e}")
+            s.boot()
+            # Check if server actually booted
+            if not s.getIsBooted():
+                log(f"{backend} (device={device}, nchnls={nchnls}) failed to boot (getIsBooted=False)")
+                try:
+                    s.shutdown()
+                except:
+                    pass
+                s = None
+                continue
+            s.start()
+            log(f"Server booted and started with {backend} (device={device}, nchnls={nchnls})")
+            break
+        except Exception as e:
+            log(f"{backend} (device={device}, nchnls={nchnls}) boot failed: {e}")
+            if s:
+                try:
+                    s.shutdown()
+                except:
+                    pass
+            s = None
+    
+    if s is None or not s.getIsBooted():
+        log("WARNING: All audio backends failed. Trying offline mode for debugging.")
+        try:
+            s = Server(audio="offline", nchnls=2, duplex=0)
+            s.boot()
+            s.start()
+            log("Server running in OFFLINE mode (no audio output)")
+        except Exception as e:
+            raise RuntimeError(f"Failed to boot pyo Server with any backend (even offline): {e}")
+    
     # Log some server info for diagnostics
     try:
         log(f"Audio backend={s.getAudio()} sr={s.getSamplingRate()} buf={s.getBufferSize()}")
@@ -119,17 +172,36 @@ def boot_server_try():
         pass
     return s
 
+print("About to call boot_server_try()...", flush=True)
 s = boot_server_try()
+try:
+    # Try different methods to get audio backend info
+    if hasattr(s, 'getAudio'):
+        AUDIO_BACKEND = s.getAudio()
+    elif hasattr(s, 'audio'):
+        AUDIO_BACKEND = s.audio
+    else:
+        AUDIO_BACKEND = "portaudio"  # Default assumption based on boot logs
+    log(f"✓ Audio backend initialized: {AUDIO_BACKEND}")
+except Exception as e:
+    AUDIO_BACKEND = "portaudio"
+    log(f"✓ Audio backend (assumed): {AUDIO_BACKEND}")
+print("Server booted, sleeping 0.1s...", flush=True)
+
+# Brief pause to ensure server is fully ready
+time.sleep(0.1)
+print("Sleep complete, continuing init...", flush=True)
 
 # Quick audio self-test: short beep so we know output works
 def _audio_beep():
     try:
-        _env = Fader(fadein=0.003, fadeout=0.18, dur=0.22).play()
-        Sine(freq=660, mul=0.12 * _env * MASTER_MUL).out()
-        _active.append({"voices":[], "env": _env, "end_time": time.time()+0.6})
-        log("Beep test triggered")
+        log("[BEEP] Starting beep test...")
+        _env = Fader(fadein=0.01, fadeout=0.2, dur=0.6).play()
+        sine = Sine(freq=660, mul=0.5 * _env).out()  # Much louder and bypassing MASTER_MUL for testing
+        _active.append({"voices":[sine], "env": _env, "end_time": time.time()+1.0})
+        log(f"[BEEP] ✓ Beep triggered! Volume=0.5, duration=0.6s, freq=660Hz")
     except Exception as e:
-        log(f"Beep failed: {e}")
+        log(f"[BEEP] ✗ Beep failed: {e}")
 
 
 # -------------------------
@@ -143,7 +215,7 @@ PROCESS_MUL = SigTo(value=0.5, time=0.3, init=0.5)
 VOICE_MUL = SigTo(value=0.6, time=0.3, init=0.6)
 
 # safety
-MAX_ACTIVE_GROUPS = 14
+MAX_ACTIVE_GROUPS = 6  # Lowered to reduce CPU load
 _active = []
 
 letters_to_midi = {chr(i+97): 60 + i for i in range(26)}
@@ -158,32 +230,56 @@ random.seed()
 # -------------------------
 def make_lively_cluster(base_freq, mul_scale=0.01):
     parts = []
-    for i in range(1,5):
-        det = random.uniform(0.995,1.005) * (1 + i*0.0015)
-        osc = Sine(freq=base_freq * (i+0.5) * det, mul=mul_scale/(i))
-        lfo = Sine(freq=random.uniform(0.005, 0.02), mul=random.uniform(0.002, 0.01), add=1.0)
-        parts.append(osc * lfo)
+    fib_ratios = [0.618, 1.0, 1.618, 2.618, 4.236]
+    num_osc = random.randint(6, 10)
+    for i in range(1, num_osc+1):
+        det = random.uniform(0.96,1.04) * (1 + i*0.0035)
+        freq = base_freq * (i + random.uniform(0.3, 1.2)) * det
+        osc = Sine(freq=freq, mul=mul_scale/(i+random.uniform(0.5,2.0)))
+        # Amplitude LFO with random phase
+        lfo_rate = random.uniform(0.001, 0.09) * random.choice(fib_ratios)
+        lfo_depth = random.uniform(0.001, 0.09) * random.choice(fib_ratios)
+        lfo_phase = random.uniform(0, 2*math.pi)
+        lfo = Sine(freq=lfo_rate, phase=lfo_phase, mul=lfo_depth, add=1.0)
+        # Pan LFO with random phase
+        pan_lfo_rate = random.uniform(0.0007, 0.07) * random.choice(fib_ratios)
+        pan_lfo_depth = random.uniform(0.3, 1.0)
+        pan_lfo_phase = random.uniform(0, 2*math.pi)
+        pan_lfo = Sine(freq=pan_lfo_rate, phase=pan_lfo_phase, mul=pan_lfo_depth, add=random.uniform(0.0,1.0))
+        # Clamp pan to [0,1]
+        pan_mod = lambda x: max(0.0, min(1.0, x))
+        panned = Pan(osc * lfo, pan=pan_mod(pan_lfo))
+        parts.append(panned)
+    # Add a filtered noise sweep with slow random modulation
     bp = Biquad(Noise(mul=mul_scale*1.2), freq=base_freq * random.uniform(1.5,2.8), q=random.uniform(0.8,2.2))
-    sweep = Sine(freq=random.uniform(0.008,0.03), mul=base_freq*0.12, add=base_freq)
+    sweep_rate = random.uniform(0.002, 0.03) * random.choice(fib_ratios)
+    sweep = Sine(freq=sweep_rate, mul=base_freq*random.uniform(0.1,0.25), add=base_freq)
     bp = Biquad(bp, freq=sweep, q=1.2)
+    # Mix all parts to stereo robustly
     return Mix(parts, voices=2) + bp
 
-bg_layers = {
-    "minimal": make_lively_cluster(20.0),
-    "sea": make_lively_cluster(28.0),
-    "forest": make_lively_cluster(26.0),
-    "industrial": make_lively_cluster(30.0)
-}
-
-# Start routing: multiply by DRONE_MUL and MASTER_MUL and output
+log("[INIT] Creating background layers...")
+bg_layers = {}
 bg_outputs = {}
-for name, obj in bg_layers.items():
-    try:
-        # keep reference to the multiplied object (but not assigning to variable that creates audio until needed)
-        out = (obj * DRONE_MUL * MASTER_MUL).out()
-        bg_outputs[name] = out
-    except Exception as e:
-        log(f"Warning: could not .out() bg layer {name}: {e}")
+
+# TEMPORARILY DISABLED - these complex background layers may be causing audio issues
+# Uncomment when audio is working reliably
+# bg_layers = {
+#     "minimal": make_lively_cluster(20.0),
+#     "sea": make_lively_cluster(28.0),
+#     "forest": make_lively_cluster(26.0),
+#     "industrial": make_lively_cluster(30.0)
+# }
+# 
+# # Start routing: multiply by DRONE_MUL and MASTER_MUL and output
+# for name, obj in bg_layers.items():
+#     try:
+#         out = (obj * DRONE_MUL * MASTER_MUL).out()
+#         bg_outputs[name] = out
+#     except Exception as e:
+#         log(f"Warning: could not .out() bg layer {name}: {e}")
+
+log("[INIT] Background layers disabled for testing")
 
 # Trigger a short beep to verify audio path on startup
 _audio_beep()
@@ -272,6 +368,8 @@ def choose_intervals():
 
 def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, tempo_scale=1.0):
     prune_active(); ensure_capacity()
+    
+    # SIMPLIFIED VERSION - Create simpler, lighter sounds to prevent audio overload
     base_notes = [letters_to_midi.get(c) for c in word.lower() if c in letters_to_midi]
     if not base_notes:
         base_notes = [random.randint(48,72)]
@@ -287,60 +385,49 @@ def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, temp
     env = Fader(fadein=0.12, fadeout=dur*0.45, dur=dur).play()
     glide = max(0.5, dur*0.22)
     voices = []
-    for midi_val, cents in chord:
+    
+    # LIMIT to first 2 notes only to reduce audio load
+    for midi_val, cents in chord[:2]:  # Only use first 2 notes
         freq = midi_to_freq_with_cents(midi_val, cents)
         sig = SigTo(value=freq, time=glide, init=freq)
-        r = random.random()
-        if r < 0.25:
-            pluck = Blit(freq=sig*random.uniform(0.995,1.005), harms=random.randint(4,8), mul=0.045)
-            pad = SuperSaw(freq=sig*0.5, detune=random.uniform(0.08,0.3), bal=0.36, mul=0.03)
-            src = (pluck + pad) * env * SEMANTIC_MUL * MASTER_MUL
-        elif r < 0.55:
-            s1 = Sine(freq=sig*0.5, mul=0.05)
-            n1 = Biquad(Noise(mul=0.02), freq=sig*random.uniform(1.3,2.4), q=1.8)
-            src = (s1 + n1) * env * SEMANTIC_MUL * MASTER_MUL
-        else:
-            if color == "cold":
-                src = FM(carrier=sig, ratio=random.uniform(1.8,2.6), index=random.uniform(2.5,6.0), mul=0.06) * env * SEMANTIC_MUL * MASTER_MUL
-            elif color == "metal":
-                src = FM(carrier=sig, ratio=random.uniform(3.0,5.0), index=random.uniform(6.0,12.0), mul=0.07) * env * SEMANTIC_MUL * MASTER_MUL
-            else:
-                src = SuperSaw(freq=sig, detune=random.uniform(0.12,0.36), bal=0.42, mul=0.05) * env * SEMANTIC_MUL * MASTER_MUL
+        # Use simple Sine instead of complex synthesis
+        src = Sine(freq=sig, mul=0.08) * env * SEMANTIC_MUL * MASTER_MUL
         panpos = random.random()
         out = Pan(src, pan=panpos).out()
-        Delay(out, delay=random.uniform(0.25,1.0), feedback=random.uniform(0.25,0.6), mul=0.6).out()
-        Freeverb(out, size=random.uniform(0.9,0.98), damp=random.uniform(0.45,0.7), bal=random.uniform(0.2,0.45)).out()
+        # Skip Delay and Freeverb to reduce audio processing load
         voices.append({"src": src, "out": out})
+    
     _active.append({"voices": voices, "env": env, "end_time": time.time()+dur+1.0})
-    log(f"PLAY word='{word}' dur={dur:.2f} root={root_midi} micro={micro}")
+    log(f"PLAY word='{word}' dur={dur:.2f} root={root_midi} micro={micro} (simplified)")
     time.sleep(dur * 0.45)
 
 # -------------------------
-# Model (LLM) sonification - process layer
+# Model (LLM) sonification - process layer (SIMPLIFIED)
 # -------------------------
 def sonify_model_response(resp_text):
     if not resp_text:
         return
     toks = re.findall(r'\w+', resp_text)
     n = len(toks)
-    parts = min(6, max(2, n//6))
-    dur = max(3.0, min(30.0, n*0.18))
+    parts = min(3, max(1, n//8))  # Reduced from 6 to 3 parts max
+    dur = max(2.0, min(15.0, n*0.15))  # Shorter duration
     env = Fader(fadein=0.6, fadeout=dur*0.6, dur=dur).play()
     voices = []
+    
+    # SIMPLIFIED: Use simple crackling noise texture instead of complex synthesis
     for i in range(parts):
-        mid = 48 + (i*3) + (n % 12)
-        cents = random.uniform(-6,6)
-        freq = midi_to_freq_with_cents(mid, cents)
-        sig = SigTo(value=freq, time=max(0.8, dur*0.12), init=freq)
-        pad = SuperSaw(freq=sig*0.5, detune=random.uniform(0.06,0.18), bal=0.36, mul=0.05)
-        arp = Sine(freq=sig*random.uniform(0.25,1.0), mul=0.02)
-        bp = Biquad(Noise(mul=0.02), freq=freq*random.uniform(1.2,2.2), q=1.8)
-        src = (pad + arp + bp) * env * PROCESS_MUL * MASTER_MUL
+        mid = 48 + (i*5) + (n % 12)
+        freq = midi_to_freq_with_cents(mid, 0)
+        # Create "crackling" effect with filtered noise and sine
+        bp = Biquad(Noise(mul=0.03), freq=freq*random.uniform(1.5,2.5), q=2.5)
+        sine = Sine(freq=freq*random.uniform(0.5,1.5), mul=0.02)
+        src = (bp + sine) * env * PROCESS_MUL * MASTER_MUL
         p = Pan(src, pan=random.random()).out()
-        Freeverb(p, size=0.98, damp=0.6, bal=0.55).out()
+        # Skip Freeverb to reduce processing
         voices.append({"src": src, "out": p})
+    
     _active.append({"voices": voices, "env": env, "end_time": time.time()+dur+1.0})
-    log(f"MODEL_SONIFY tokens={n} parts={parts} dur={dur:.1f}")
+    log(f"MODEL_SONIFY tokens={n} parts={parts} dur={dur:.1f} (simplified crackling)")
 
 # -------------------------
 # TTS: Coqui (preferred) or pyttsx3 -> wav -> SfPlayer -> effects
@@ -350,96 +437,22 @@ def sonify_model_response(resp_text):
 _coqui_model = None
 
 def get_coqui_model():
-    global _coqui_model
-    if _coqui_model is None and COQUI_TTS:
-        try:
-            # Use a fast multilingual model; adjust as needed
-            _coqui_model = CoquiTTS(model_name="tts_models/en/ljspeech/tacotron2-DDC", progress_bar=False, gpu=False)
-            log("Coqui model loaded: tts_models/en/ljspeech/tacotron2-DDC")
-        except Exception as e:
-            log(f"Coqui model load failed: {e}")
-    return _coqui_model
+    return None  # Coqui TTS disabled
 
 def synthesize_tts_to_wav(text, filename, rate=150, voice_idx=None):
-    # Try Coqui first (more natural)
-    if COQUI_TTS:
-        try:
-            model = get_coqui_model()
-            if model:
-                model.tts_to_file(text=text, file_path=filename)
-                log(f"Coqui TTS: '{text[:40]}...'")
-                return True
-        except Exception as e:
-            log(f"Coqui TTS failed: {e}, falling back to pyttsx3")
-    
-    # Fallback to pyttsx3
-    if PYTTSX3:
-        try:
-            engine = pyttsx3.init()
-            try:
-                engine.setProperty('rate', rate)
-                if voice_idx is not None:
-                    engine.setProperty('voice', voice_idx)
-            except Exception:
-                pass
-            engine.save_to_file(text, filename)
-            engine.runAndWait()
-            engine.stop()
-            log(f"pyttsx3 TTS: '{text[:40]}...'")
-            return True
-        except Exception as e:
-            log(f"pyttsx3 TTS failed: {e}")
-            return False
-    
-    log("No TTS engine available")
+    # TTS completely disabled to fix audio issues
+    log(f"[TTS] DISABLED - skipping TTS for: '{text[:40]}...'")
     return False
 
 def play_tts_wav_via_pyo(filepath, route_through_fx=True, pitch_shift_cents=0):
-    # Play the WAV through pyo SfPlayer and apply small effects; controlled by VOICE_MUL
-    try:
-        sf = SfPlayer(filepath, speed=1.0, loop=False, mul=VOICE_MUL * MASTER_MUL)
-        # optionally pitch shift by playing at different speed
-        if pitch_shift_cents != 0:
-            speed = 2 ** (pitch_shift_cents/1200.0)
-            sf.speed = speed
-        p = Pan(sf, pan=random.random()).out()
-        # effects chain
-        d = Delay(p, delay=random.uniform(0.12,0.55), feedback=random.uniform(0.18,0.5), mul=0.7).out()
-        Freeverb(d, size=random.uniform(0.85,0.98), damp=random.uniform(0.4,0.7), bal=random.uniform(0.2,0.6)).out()
-        _active.append({"voices":[sf], "env": None, "end_time": time.time()+10.0})
-    except Exception as e:
-        log(f"play_tts_via_pyo failed: {e}")
+    # TTS completely disabled to fix audio issues
+    log(f"[TTS] DISABLED - skipping playback")
+    return
 
 def tts_worker_then_play(text, route_fx=True):
-    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    tmp.close()
-    wav_path = tmp.name
-    # random expressive choices for voice rate/attitude
-    rate = random.randint(110, 190)
-    pitch_cents = random.choice([0, -30, 20, -10, 10]) if random.random() < 0.3 else 0
-    ok = synthesize_tts_to_wav(text, wav_path, rate=rate)
-    if ok:
-        if route_fx:
-            play_tts_wav_via_pyo(wav_path, route_through_fx=True, pitch_shift_cents=pitch_cents)
-        else:
-            # play via system (aplay) if available
-            try:
-                subprocess.run(["aplay", wav_path], check=False)
-            except Exception:
-                # fallback to direct pyttsx3 speak (blocking)
-                try:
-                    engine = pyttsx3.init()
-                    engine.say(text); engine.runAndWait(); engine.stop()
-                except Exception:
-                    pass
-    else:
-        log("TTS failed to synthesize WAV")
-    # optionally remove wav after time
-    try:
-        time.sleep(6)
-        os.unlink(wav_path)
-    except Exception:
-        pass
+    # TTS completely disabled to fix audio issues
+    log(f"[TTS] DISABLED - skipping worker thread for: '{text[:40]}...'")
+    return
 
 # -------------------------
 # Semantics analyzer (ollama if available, otherwise heuristics)
@@ -451,6 +464,7 @@ def analyze_semantics(text):
         info["micro"] = True
     if OLLAMA_AVAILABLE:
         try:
+            log(f"[Ollama] Calling semantic analysis for: '{text[:50]}...'")
             resp = ollama.chat(model="tinyllama:latest", messages=[{"role":"user","content":f"Return short keywords for tone, speed, octave, micro yes/no, scene preference for: {text}"}])
             content = ""
             if hasattr(resp, "message") and hasattr(resp.message, "content"):
@@ -458,6 +472,7 @@ def analyze_semantics(text):
             else:
                 content = str(resp).lower()
             info["raw"] = content
+            log(f"[Ollama] Response: {content[:100]}...")
             if "cold" in content: info["color"]="cold"
             if "warm" in content: info["color"]="warm"
             if "industrial" in content or "metal" in content: info["color"]="metal"
@@ -468,7 +483,7 @@ def analyze_semantics(text):
             if "sea" in content: info["scene"]="sea"
             if "forest" in content: info["scene"]="forest"
         except Exception as e:
-            log(f"Ollama analyze failed: {e}")
+            log(f"✗ Ollama analyze failed: {e}")
     # heuristics fallback if no model or empty response
     if not info["raw"]:
         if any(w in t for w in ["sea","ocean","wave"]): info["scene"]="sea"
@@ -509,10 +524,9 @@ def semantic_sonify(text):
     tempo_scale = 1.4 if speed == "fast" else (0.6 if speed == "slow" else 1.0)
     micro = info.get("micro", False)
 
-    # Speak the user input immediately (Coqui or pyttsx3) so voice is heard during processing
-    tts_should_route = True  # always route through FX for richer sound
+    # Play the TTS voice first, blocking, so it is always heard
     if COQUI_TTS or PYTTSX3:
-        threading.Thread(target=tts_worker_then_play, args=(text, tts_should_route), daemon=True).start()
+        tts_worker_then_play(text, True)  # not in a thread, so it blocks
 
     tokens = re.findall(r"[A-Za-z0-9']+|[.,;:!?()\\-]", text)
     for tok in tokens:
@@ -540,14 +554,14 @@ def semantic_sonify(text):
     # if Ollama available, also sonify model response and speak it
     if OLLAMA_AVAILABLE:
         try:
-            log("Ollama: generating response...")
+            log(f"[Ollama] Generating conversational response for: '{text[:50]}...'")
             resp = ollama.chat(model="tinyllama:latest", messages=[{"role":"user","content":text}])
             content = ""
             if hasattr(resp, "message") and hasattr(resp.message, "content"):
                 content = resp.message.content
             else:
                 content = str(resp)
-            log(f"Ollama response: {content[:100]}...")
+            log(f"[Ollama] ✓ Got response ({len(content)} chars): {content[:100]}...")
             
             # Speak the model response immediately (more likely to hear with Coqui)
             if (COQUI_TTS or PYTTSX3) and random.random() < 0.6:  # increased probability
@@ -556,7 +570,9 @@ def semantic_sonify(text):
             # Sonify model response as process layer
             sonify_model_response(content)
         except Exception as e:
-            log(f"Ollama error: {e}")
+            log(f"✗ [Ollama] Error generating response: {e}")
+    else:
+        log("[Ollama] Not available - skipping LLM response generation")
 
 # -------------------------
 # Pygame UI: big window + ball + sliders + text input box
@@ -577,6 +593,8 @@ KNOB_R = 10
 input_rect = pygame.Rect(40, 520, 860, 40)
 active_input = False
 input_text = ""
+# Audio test button
+audio_test_btn = pygame.Rect(MARGIN + SL_W + 80, 580, 140, 35)
 
 # slider values (0..1)
 drone_val = float(DRONE_MUL.value)
@@ -592,6 +610,13 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     screen.fill((12,12,16))
     # big ball centered with random drift
     pygame.draw.circle(screen, ball_color, (WIDTH//2, HEIGHT//3), int(ball_radius))
+    # Audio test button
+    btn_color = (50,100,120)
+    pygame.draw.rect(screen, btn_color, audio_test_btn, border_radius=5)
+    pygame.draw.rect(screen, (120,180,200), audio_test_btn, width=2, border_radius=5)
+    btn_txt = small.render("Audio Test", True, (240,240,240))
+    screen.blit(btn_txt, (audio_test_btn.x + 18, audio_test_btn.y + 10))
+
     # draw sliders
     # Voice slider
     screen.blit(font.render("VOICE (TTS) Vol", True, (230,230,230)), (MARGIN, S4_Y - 24))
@@ -625,11 +650,25 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
 
     # text input box
     pygame.draw.rect(screen, (30,30,40), input_rect, border_radius=6)
+    if active_input:
+        pygame.draw.rect(screen, (100,160,240), input_rect, width=2, border_radius=6)
     txt_surface = font.render(input_text, True, (240,240,240))
     screen.blit(txt_surface, (input_rect.x+8, input_rect.y+8))
 
     # CPU and scene
-    screen.blit(small.render(f"CPU {cpu_pct:.1f}%  Scene: {scene_label}", True, (200,200,200)), (MARGIN, 20))
+    status = f"CPU {cpu_pct:.1f}%  Scene: {scene_label}"
+    try:
+        mv = float(MASTER_MUL.value)
+    except Exception:
+        mv = 1.0
+    if mv <= 0.01:
+        status += "  [MUTED]"
+    if AUDIO_BACKEND.lower() == "offline":
+        status += "  [AUDIO OFFLINE]"
+    screen.blit(small.render(status, True, (200,200,200)), (MARGIN, 20))
+    # Show audio backend in top-right
+    backend_info = f"Audio: {AUDIO_BACKEND}"
+    screen.blit(small.render(backend_info, True, (160,160,180)), (WIDTH - 200, 20))
 
     pygame.display.flip()
 
@@ -643,6 +682,7 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
 # -------------------------
 clock = pygame.time.Clock()
 last_cpu_check = time.time()
+last_cpu_log = 0  # Track when we last logged CPU
 cpu_pct = 0.0
 ball_color = (80,160,220)
 ball_radius_base = 60  # base radius; we'll allow up to ~10x visually as requested
@@ -654,10 +694,10 @@ while running:
             running = False
         elif ev.type == pygame.KEYDOWN:
             # quick controls for audio diagnostics
-            if ev.key == pygame.K_b:  # beep
+            if (not active_input) and ev.key == pygame.K_b:  # beep (when not typing)
                 _audio_beep()
                 continue
-            if ev.key == pygame.K_m:  # master mute toggle
+            if (not active_input) and ev.key == pygame.K_m:  # master mute toggle (when not typing)
                 try:
                     if float(MASTER_MUL.value) > 0.01:
                         MASTER_MUL.time = 0.05; MASTER_MUL.setValue(0.0)
@@ -683,6 +723,16 @@ while running:
                 input_text += ev.unicode
         elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             mx,my = ev.pos
+            # Audio test button click
+            if audio_test_btn.collidepoint(mx,my):
+                log(f"Audio test clicked (backend={AUDIO_BACKEND})")
+                _audio_beep()
+                continue
+            # toggle focus for text input
+            if input_rect.collidepoint(mx,my):
+                active_input = True
+            else:
+                active_input = False
             # check which slider clicked
             if MARGIN <= mx <= MARGIN + SL_W:
                 # voice slider
@@ -716,11 +766,25 @@ while running:
 
     # periodic CPU poll
     if PSUTIL:
-        if time.time() - last_cpu_check > 0.06:
+        if time.time() - last_cpu_check > 0.5:  # Check every 0.5s instead of 0.06s
             cpu_pct = psutil.cpu_percent(interval=None)
             last_cpu_check = time.time()
     else:
         cpu_pct = random.uniform(2, 12)
+
+    # Log CPU usage for diagnostics (reduced frequency - every 30 seconds)
+    current_time = int(time.time())
+    if current_time != last_cpu_log and current_time % 30 == 0:
+        log(f"[CPU] cpu_pct={cpu_pct:.1f}% | active_voices={len(_active)} | OLLAMA={OLLAMA_AVAILABLE}")
+        last_cpu_log = current_time
+    # Emergency CPU cap: if CPU > 90%, mute all multipliers
+    if cpu_pct > 90.0:
+        if MASTER_MUL.value > 0.01:
+            MASTER_MUL.setValue(0.0)
+            log("[CPU] Emergency mute: CPU > 90%")
+    elif MASTER_MUL.value == 0.0 and cpu_pct < 60.0:
+        MASTER_MUL.setValue(1.0)
+        log("[CPU] Unmuted: CPU normalized")
 
     # ball dynamics: grow with CPU and with number of active model voices
     active_model_energy = sum(1 for g in _active if g.get("end_time",0) > time.time())
