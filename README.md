@@ -27,16 +27,31 @@ pip install -r requirements.txt
 python generate_sound.py
 ```
 
-Keybindings inside the window:
-- Type text and press Enter to sonify it
-- b: quick beep test (verifies audio path)
-- m: toggle master mute
+## Using the Interface
 
-Sliders:
-- VOICE (TTS) volume
-- DRONE ambient bed
-- SEMANTIC chordal/tonal layer
-- PROCESS model-driven layer
+### Text Input
+- Type evocative text and press Enter to generate sounds
+- The AI will respond conversationally (may ask questions for clarity)
+- Each interaction uses a different voice (10 English voices rotate)
+
+### Buttons (Lower Right)
+- **Audio Test**: Verify audio is working (660Hz beep)
+- **Record**: Start recording audio output to WAV file
+- **Stop Rec**: Stop recording
+- **◄ Voice / Voice ►**: Manually cycle through TTS voices
+- **♪ Chords OFF/ON**: Toggle chord generation from AI responses
+  - **RED (OFF)**: Clean audio, no buffer underruns (default)
+  - **GREEN (ON)**: Musical chords, may cause clicking on long responses
+
+### Keyboard Shortcuts
+- **b**: Quick beep test (when not typing)
+- **m**: Toggle master mute
+
+### Volume Sliders (Left Side)
+- **VOICE (TTS)**: Controls text-to-speech volume
+- **BACKGROUND DRONE**: Ambient atmospheric layer
+- **SEMANTIC (Input)**: Chords generated from your typed words
+- **PROCESS (Response)**: AI response layer volume
 
 ## pyo install notes (Linux)
 
