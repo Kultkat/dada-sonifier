@@ -91,7 +91,7 @@ log(f"CodeLlama Stage 2: {'ENABLED (slow but intelligent)' if CODELLAMA_ENABLED 
 
 # CHORD GENERATION: Toggle LLM response sonification (can cause buffer underruns)
 # Set to False to disable chord generation and eliminate underrun "beat"
-ENABLE_RESPONSE_CHORDS = False  # DISABLED - Prevents underrun clicking/ticking
+ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may have minor audio artifacts)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
 COQUI_TTS = False
@@ -310,6 +310,10 @@ try:
     print("Creating VOICE_MUL...", flush=True)
     VOICE_MUL = SigTo(value=1.0, time=0.3, init=1.0)      # Start at 1.0
     print("✓ VOICE_MUL created", flush=True)
+
+    print("Creating LIGO_MUL...", flush=True)
+    LIGO_MUL = SigTo(value=1.0, time=0.3, init=1.0)       # LIGO strain volume
+    print("✓ LIGO_MUL created", flush=True)
     
     log("✓ Mixer controls initialized")
     print("✓ All mixer SigTo controls created successfully!", flush=True)
@@ -720,6 +724,108 @@ _coqui_model = None
 
 def get_coqui_model():
     return None  # Coqui TTS disabled
+
+
+# -------------------------
+# LIGO gravitational wave playback
+# -------------------------
+_ligo_player = None   # holds {"reader", "table", "end_time"} while playing
+_ligo_playing = False
+LIGO_DEFAULT_PATH = os.path.expanduser("~/Downloads/H-H1_GWOSC_O4a_4KHZ_R1-1368195072-4096.hdf5")
+
+def play_ligo_strain(path=None, start_sec=None, duration_sec=60,
+                     bp_low=20, bp_high=2000, speed=1.0):
+    """Load LIGO strain from HDF5, bandpass + normalize, play through pyo DataTable.
+    Runs in a background thread so the GUI stays responsive."""
+    global _ligo_player, _ligo_playing
+
+    if _ligo_playing:
+        log("[LIGO] Already playing — stopping current playback")
+        stop_ligo()
+        return
+
+    if path is None:
+        path = LIGO_DEFAULT_PATH
+    if not os.path.isfile(path):
+        log(f"[LIGO] File not found: {path}")
+        return
+
+    _ligo_playing = True
+    log(f"[LIGO] Loading {os.path.basename(path)}...")
+
+    try:
+        # import the loader from our sonify_gw module
+        ligo_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src")
+        sys.path.insert(0, ligo_src)
+        from sonify_gw import load_gw_strain, bandpass as gw_bandpass, normalize as gw_normalize
+
+        strain, info = load_gw_strain(path, start_sec=start_sec,
+                                       duration_sec=duration_sec)
+        log(f"[LIGO] {info['detector']} | {info['samples']:,} samples @ {info['sample_rate']} Hz")
+
+        # process
+        filtered = gw_bandpass(strain, bp_low, bp_high, info["sample_rate"])
+        audio = gw_normalize(filtered, target_peak=0.7)
+
+        # resample to match the running pyo server sample rate
+        import numpy as np
+        server_sr = int(s.getSamplingRate())
+        src_sr = info["sample_rate"]
+        if src_sr != server_sr:
+            orig_t = np.linspace(0, 1, len(audio))
+            new_len = int(len(audio) * server_sr / src_sr)
+            new_t = np.linspace(0, 1, new_len)
+            audio = np.interp(new_t, orig_t, audio)
+            log(f"[LIGO] Resampled {src_sr} → {server_sr} Hz ({new_len:,} samples)")
+
+        # load into DataTable and play through mixer
+        from pyo import DataTable, TableRead
+        table = DataTable(size=len(audio), init=audio.tolist())
+        freq = speed / (len(audio) / server_sr)
+        reader = TableRead(table, freq=freq, loop=False,
+                           mul=0.9 * LIGO_MUL * MASTER_MUL).out()
+
+        play_dur = len(audio) / server_sr / speed
+        _ligo_player = {
+            "reader": reader, "table": table,
+            "end_time": time.time() + play_dur,
+            "duration": play_dur,
+            "start_time": time.time(),
+            "info": info,
+        }
+        log(f"[LIGO] Playing {play_dur:.1f}s (speed={speed}x)")
+
+        # wait for playback to finish then clean up
+        time.sleep(play_dur + 0.3)
+        stop_ligo()
+
+    except Exception as e:
+        log(f"[LIGO] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        _ligo_playing = False
+
+
+def stop_ligo():
+    """Stop current LIGO playback."""
+    global _ligo_player, _ligo_playing
+    if _ligo_player and "reader" in _ligo_player:
+        try:
+            _ligo_player["reader"].stop()
+        except Exception:
+            pass
+    _ligo_player = None
+    _ligo_playing = False
+    log("[LIGO] Playback stopped")
+
+
+def ligo_progress():
+    """Return (elapsed, total) for LIGO playback, or None."""
+    if _ligo_player and _ligo_playing:
+        elapsed = time.time() - _ligo_player["start_time"]
+        total = _ligo_player["duration"]
+        return (min(elapsed, total), total)
+    return None
 
 def synthesize_tts_to_wav(text, filename, rate=150, voice_idx=None):
     """Generate TTS with rotating voices for variety"""
@@ -1202,7 +1308,7 @@ Generate ONLY the Python function code for the requested instrument/sound."""
 # Pygame UI: BIGGER window + ball + MIXER SLIDERS + text input box
 # -------------------------
 pygame.init()
-WIDTH, HEIGHT = 1400, 900  # BIGGER: was 1000x800, now 1400x900
+WIDTH, HEIGHT = 1400, 950  # Expanded for LIGO slider
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Semantic Dada Sonifier — v21 with Mixer")
 font = pygame.font.SysFont("DejaVuSans", 24)  # Larger for readability
@@ -1210,7 +1316,7 @@ small = pygame.font.SysFont("DejaVuSans", 16)  # Also increased
 
 # MIXER SLIDER LAYOUT - adjusted for bigger window (1400x900)
 SL_W = 800; SL_H = 25; MARGIN = 50  # Wider sliders
-S1_Y = 700; S2_Y = 760; S3_Y = 820; S4_Y = 640  # voice slider (TTS disabled)
+S1_Y = 700; S2_Y = 760; S3_Y = 820; S4_Y = 640; S5_Y = 868  # S5_Y = LIGO slider
 KNOB_R = 12  # Bigger knobs
 
 # text input box - WIDER
@@ -1227,6 +1333,8 @@ voice_prev_btn = pygame.Rect(BTN_X, 835, 75, 30)
 voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
 # Chord toggle button (NEW - prevents underruns)
 chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
+# LIGO gravitational wave playback button
+ligo_btn = pygame.Rect(BTN_X, 645, 160, 35)
 # Ollama response display
 last_ollama_response = ""
 # Recording state
@@ -1238,6 +1346,7 @@ sem_val = float(SEMANTIC_MUL.value) / SLIDER_MAX
 proc_val = float(PROCESS_MUL.value) / SLIDER_MAX
 voice_val = float(VOICE_MUL.value) / SLIDER_MAX
 voice_muted = False
+ligo_val = float(LIGO_MUL.value) / SLIDER_MAX
 
 dragging = None
 running = True
@@ -1330,6 +1439,25 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     chord_txt = small.render("♪ Chords ON" if ENABLE_RESPONSE_CHORDS else "♪ Chords OFF", True, (240,240,240))
     screen.blit(chord_txt, (chord_toggle_btn.x + 28, chord_toggle_btn.y + 10))
 
+    # LIGO button
+    ligo_color = (40, 100, 160) if not _ligo_playing else (160, 80, 40)
+    ligo_border = (80, 180, 255) if not _ligo_playing else (255, 140, 60)
+    pygame.draw.rect(screen, ligo_color, ligo_btn, border_radius=5)
+    pygame.draw.rect(screen, ligo_border, ligo_btn, width=2, border_radius=5)
+    ligo_label = "■ Stop LIGO" if _ligo_playing else "⭐ Play LIGO"
+    ligo_txt = small.render(ligo_label, True, (240,240,240))
+    screen.blit(ligo_txt, (ligo_btn.x + 28, ligo_btn.y + 10))
+    # LIGO progress bar (below button when playing)
+    prog = ligo_progress()
+    if prog:
+        elapsed, total = prog
+        pct = elapsed / max(total, 0.01)
+        bar_y = ligo_btn.y + ligo_btn.height + 3
+        pygame.draw.rect(screen, (30,30,50), (ligo_btn.x, bar_y, ligo_btn.width, 6))
+        pygame.draw.rect(screen, (80,180,255), (ligo_btn.x, bar_y, int(ligo_btn.width * pct), 6))
+        time_txt = small.render(f"{elapsed:.0f}s / {total:.0f}s", True, (140,200,255))
+        screen.blit(time_txt, (ligo_btn.x + 5, bar_y + 8))
+
     # draw sliders
     # Voice slider
     screen.blit(font.render("VOICE (TTS) Vol", True, (230,230,230)), (MARGIN, S4_Y - 24))
@@ -1355,11 +1483,18 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     pygame.draw.rect(screen, (0,255,200), (MARGIN, S3_Y, int(SL_W*proc_val), SL_H))
     pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*proc_val), S3_Y + SL_H//2), KNOB_R)
 
+    # MIXER: LIGO slider (gravitational wave strain) - BLUE/INDIGO
+    screen.blit(font.render("LIGO STRAIN (gravitational waves)", True, (80,180,255)), (MARGIN, S5_Y - 28))
+    pygame.draw.rect(screen, (45,45,55), (MARGIN, S5_Y, SL_W, SL_H))
+    pygame.draw.rect(screen, (80,180,255), (MARGIN, S5_Y, int(SL_W*ligo_val), SL_H))
+    pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*ligo_val), S5_Y + SL_H//2), KNOB_R)
+
     # label values
     screen.blit(small.render(f"VOICE {voice_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S4_Y))
     screen.blit(small.render(f"DRONE {drone_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S1_Y))
     screen.blit(small.render(f"SEM {sem_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S2_Y))
     screen.blit(small.render(f"PROC {proc_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S3_Y))
+    screen.blit(small.render(f"LIGO {ligo_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S5_Y))
 
     # Ollama response display (MORE SPACE for longer responses)
     if last_ollama_response:
@@ -1425,11 +1560,8 @@ ball_color = (80,160,220)
 ball_radius_base = 60  # base radius; we'll allow up to ~10x visually as requested
 ball_radius = ball_radius_base
 
-# Declare globals we'll modify in event handlers
-global_vars_to_modify = ['ENABLE_RESPONSE_CHORDS', 'tts_current_voice']
-
+# Variables modified in event handlers: ENABLE_RESPONSE_CHORDS, tts_current_voice
 while running:
-    global ENABLE_RESPONSE_CHORDS  # Allow toggling chord generation
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT:
             running = False
@@ -1509,6 +1641,13 @@ while running:
                 status = "ENABLED" if ENABLE_RESPONSE_CHORDS else "DISABLED"
                 log(f"[CHORDS] Response chord generation {status}")
                 continue
+            # LIGO button click
+            if ligo_btn.collidepoint(mx,my):
+                if _ligo_playing:
+                    stop_ligo()
+                else:
+                    threading.Thread(target=play_ligo_strain, daemon=True).start()
+                continue
             # toggle focus for text input
             if input_rect.collidepoint(mx,my):
                 active_input = True
@@ -1525,6 +1664,8 @@ while running:
                     dragging = ("sem", mx)
                 elif S3_Y <= my <= S3_Y + SL_H:
                     dragging = ("proc", mx)
+                elif S5_Y <= my <= S5_Y + SL_H:
+                    dragging = ("ligo", mx)
         elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
             dragging = None
         elif ev.type == pygame.MOUSEMOTION and dragging:
@@ -1546,6 +1687,9 @@ while running:
             elif name == "proc":
                 proc_val = rel
                 PROCESS_MUL.time = 0.08; PROCESS_MUL.setValue(scaled_val)
+            elif name == "ligo":
+                ligo_val = rel
+                LIGO_MUL.time = 0.08; LIGO_MUL.setValue(scaled_val)
 
     # periodic CPU poll
     if PSUTIL:
