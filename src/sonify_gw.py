@@ -11,6 +11,8 @@ Usage:
     python src/sonify_gw.py ~/Downloads/H-H1_GWOSC_*.hdf5 --mode spectral
     python src/sonify_gw.py ~/Downloads/H-H1_GWOSC_*.hdf5 --start 200 --duration 30
     python src/sonify_gw.py ~/Downloads/H-H1_GWOSC_*.hdf5 --speed 1 --bandpass 20 500
+    python src/sonify_gw.py ~/Downloads/H-H1_GWOSC_*.hdf5 --wav output.wav
+    python src/sonify_gw.py ~/Downloads/H-H1_GWOSC_*.hdf5 --mode spectral --wav spectral.wav
 
 Keys during playback:
     SPACE — pause / resume
@@ -101,16 +103,36 @@ def normalize(data, target_peak=0.8):
     return data * (target_peak / peak)
 
 
-def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000):
+def save_wav(path, audio, sample_rate=44100):
+    """Save float64 audio array to 16-bit WAV file."""
+    import wave
+    import struct
+
+    # clip to [-1, 1] and convert to int16
+    audio = np.clip(audio, -1.0, 1.0)
+    pcm = (audio * 32767).astype(np.int16)
+
+    with wave.open(path, "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+
+    duration = len(audio) / sample_rate
+    size_mb = os.path.getsize(path) / (1024 * 1024)
+    print(f"  WAV saved: {path}")
+    print(f"  {duration:.1f}s, {sample_rate} Hz, 16-bit mono, {size_mb:.1f} MB")
+
+
+def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000, wav_path=None):
     """
     Direct playback: the raw strain IS the audio waveform.
     LIGO data at 4096 Hz is already in the audible range.
     We bandpass filter and normalize, then play through pyo.
+    If wav_path is set, saves to WAV file instead of playing.
     """
-    from pyo import Server, DataTable, TableRead, pa_get_default_output
-
     sr = info["sample_rate"]
-    print(f"\n  Direct playback mode")
+    print(f"\n  Direct {'export' if wav_path else 'playback'} mode")
     print(f"  Detector: {info['detector']}, UTC: {info['utc_start']}")
     print(f"  {info['samples']:,} samples @ {sr} Hz = {info['segment_duration']}s")
     print(f"  Bandpass: {bp_low}–{bp_high} Hz")
@@ -132,6 +154,13 @@ def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000):
         new_time = np.linspace(0, 1, new_len)
         audio = np.interp(new_time, orig_time, audio)
         print(f"  Resampled {sr} → {playback_sr} Hz ({new_len:,} samples)")
+
+    # WAV export mode — write file and return
+    if wav_path:
+        save_wav(wav_path, audio, playback_sr)
+        return
+
+    from pyo import Server, DataTable, TableRead, pa_get_default_output
 
     dev = pa_get_default_output()
     s = Server(sr=playback_sr, duplex=0, audio="portaudio")
@@ -198,10 +227,12 @@ def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000):
         print("  Done.")
 
 
-def play_spectral(strain, info, speed=1.0, window_sec=0.5, freq_range=(80, 3000)):
+def play_spectral(strain, info, speed=1.0, window_sec=0.5, freq_range=(80, 3000),
+                   wav_path=None):
     """
     Spectral sonification: break strain into windows, compute RMS energy
     and dominant frequency, map to sine wave parameters.
+    If wav_path is set, renders offline to WAV instead of live playback.
     """
     from pyo import Server, Sine, Fader, pa_get_default_output
 
@@ -261,14 +292,49 @@ def play_spectral(strain, info, speed=1.0, window_sec=0.5, freq_range=(80, 3000)
     print(f"  Centroid range: {cent_min:.1f} – {cent_max:.1f} Hz")
     print(f"  Freq output: {freq_range[0]}–{freq_range[1]} Hz")
 
-    # play
+    note_dur = window_sec / speed
+
+    # WAV export mode — render offline
+    if wav_path:
+        playback_sr = 44100
+        samples_per_note = int(note_dur * playback_sr)
+        total_samples = samples_per_note * len(events)
+        output = np.zeros(total_samples, dtype=np.float64)
+
+        fade_in = int(min(0.01, note_dur * 0.1) * playback_sr)
+        fade_out = int(min(0.03, note_dur * 0.2) * playback_sr)
+
+        for idx, e in enumerate(events):
+            freq = log_map(e["centroid"], cent_min, cent_max,
+                           freq_range[0], freq_range[1])
+            amp = lin_map(e["rms"], rms_min, rms_max, 0.02, 0.5)
+
+            t = np.arange(samples_per_note) / playback_sr
+            tone = np.sin(2 * np.pi * freq * t) * amp
+
+            # apply fade envelope
+            env = np.ones(samples_per_note)
+            if fade_in > 0:
+                env[:fade_in] = np.linspace(0, 1, fade_in)
+            if fade_out > 0:
+                env[-fade_out:] = np.linspace(1, 0, fade_out)
+            tone *= env
+
+            start = idx * samples_per_note
+            output[start:start + samples_per_note] += tone
+
+        output = normalize(output, target_peak=0.7)
+        save_wav(wav_path, output, playback_sr)
+        return
+
+    # Live playback
+    from pyo import Server, Sine, Fader, pa_get_default_output
+
     dev = pa_get_default_output()
     s = Server(duplex=0, audio="portaudio")
     s.setOutputDevice(dev)
     s.boot()
     s.start()
-
-    note_dur = window_sec / speed
 
     try:
         import pygame
@@ -350,6 +416,8 @@ def main():
                         help="Bandpass filter range in Hz (default: 20 2000)")
     parser.add_argument("--window", type=float, default=0.5,
                         help="Window size in seconds for spectral mode (default: 0.5)")
+    parser.add_argument("--wav", type=str, default=None,
+                        help="Export sonification to WAV file instead of playing")
     args = parser.parse_args()
 
     if args.all:
@@ -360,9 +428,11 @@ def main():
 
     if args.mode == "direct":
         play_direct(strain, info, speed=args.speed,
-                    bp_low=args.bandpass[0], bp_high=args.bandpass[1])
+                    bp_low=args.bandpass[0], bp_high=args.bandpass[1],
+                    wav_path=args.wav)
     else:
-        play_spectral(strain, info, speed=args.speed, window_sec=args.window)
+        play_spectral(strain, info, speed=args.speed, window_sec=args.window,
+                      wav_path=args.wav)
 
 
 if __name__ == "__main__":
