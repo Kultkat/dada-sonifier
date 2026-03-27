@@ -103,25 +103,37 @@ def normalize(data, target_peak=0.8):
     return data * (target_peak / peak)
 
 
-def save_wav(path, audio, sample_rate=44100):
-    """Save float64 audio array to 16-bit WAV file."""
+def save_wav(path, audio, sample_rate=48000, stereo=True):
+    """Save float64 audio array to 16-bit WAV file.
+    If stereo=True and audio is mono, duplicate to both channels."""
     import wave
-    import struct
 
-    # clip to [-1, 1] and convert to int16
     audio = np.clip(audio, -1.0, 1.0)
     pcm = (audio * 32767).astype(np.int16)
+    nchannels = 1
+
+    if stereo and pcm.ndim == 1:
+        # Duplicate mono to stereo (interleaved L R L R ...)
+        stereo_pcm = np.empty(len(pcm) * 2, dtype=np.int16)
+        stereo_pcm[0::2] = pcm
+        stereo_pcm[1::2] = pcm
+        pcm = stereo_pcm
+        nchannels = 2
+    elif pcm.ndim == 2:
+        nchannels = pcm.shape[1]
+        pcm = pcm.flatten()
 
     with wave.open(path, "w") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(nchannels)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm.tobytes())
 
+    ch_label = "stereo" if nchannels == 2 else "mono"
     duration = len(audio) / sample_rate
     size_mb = os.path.getsize(path) / (1024 * 1024)
     print(f"  WAV saved: {path}")
-    print(f"  {duration:.1f}s, {sample_rate} Hz, 16-bit mono, {size_mb:.1f} MB")
+    print(f"  {duration:.1f}s, {sample_rate} Hz, 16-bit {ch_label}, {size_mb:.1f} MB")
 
 
 def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000, wav_path=None):
@@ -146,7 +158,7 @@ def play_direct(strain, info, speed=1.0, bp_low=20, bp_high=2000, wav_path=None)
     print(f"  Peak amplitude after processing: {np.max(np.abs(audio)):.4f}")
 
     # boot pyo server at the LIGO sample rate (or resample)
-    playback_sr = 44100
+    playback_sr = 48000
     if sr != playback_sr:
         # resample using linear interpolation
         orig_time = np.linspace(0, 1, len(audio))

@@ -39,7 +39,7 @@ import wave
 import struct
 
 # ─── Constants ───────────────────────────────────────────────────────────────
-WIDTH, HEIGHT = 1100, 700
+WIDTH, HEIGHT = 1100, 760
 MARGIN = 40
 FPS = 40
 DEFAULT_HDF5 = os.path.expanduser(
@@ -63,14 +63,15 @@ TXT_DIM   = (140, 140, 160)
 class State:
     strain = None          # raw strain array (float64)
     info = None            # metadata dict
-    audio = None           # processed audio (float64)
-    playback_sr = 4096     # native LIGO sample rate — already audible
+    audio = None           # processed audio (float64, stereo interleaved)
+    playback_sr = 48000    # output sample rate — 48 kHz professional standard
 
     # playback
     playing = False
     play_start = 0.0
     play_duration = 0.0
     reader = None
+    panner = None          # Pan object for stereo panning
     table = None
     _wav_path = None       # temp WAV file for SfPlayer
 
@@ -78,6 +79,7 @@ class State:
     spread = 0.35          # data spread: 0 = very melodic, 1 = raw wide
     volume = 0.7           # master volume
     speed = 0.5            # playback speed (maps to 0.25x–4x)
+    pan = 0.5              # stereo pan: 0 = hard left, 0.5 = center, 1 = hard right
     reverb_mix = 0.3       # reverb wet/dry
     bp_low_norm = 0.0      # bandpass low  (maps 20–500 Hz)
     bp_high_norm = 1.0     # bandpass high (maps 500–2000 Hz)
@@ -116,7 +118,7 @@ def spread_freq_range(spread_val):
 # ─── Audio processing ────────────────────────────────────────────────────────
 def process_strain():
     """Re-process the raw strain with current slider values.
-    Returns processed audio array at playback_sr."""
+    Returns processed mono audio array resampled to playback_sr (48 kHz)."""
     if ST.strain is None:
         return None
 
@@ -148,8 +150,12 @@ def process_strain():
         audio = sign * (np.abs(audio) ** (1.0 / compress))
         audio = np.tanh(audio * 1.5)  # re-apply soft clip after compression
 
-    # No resampling — LIGO's 4096 Hz is already in the audible range.
-    # pyo server runs at the native sample rate.
+    # Resample from LIGO native rate to 48 kHz output
+    if sr != ST.playback_sr:
+        orig_time = np.linspace(0, 1, len(audio))
+        new_len = int(len(audio) * ST.playback_sr / sr)
+        new_time = np.linspace(0, 1, new_len)
+        audio = np.interp(new_time, orig_time, audio)
 
     return audio
 
@@ -162,7 +168,7 @@ REVERB = None
 
 def boot_audio():
     global server, VOL_SIG, REVERB
-    dev = 13
+    dev = pa_get_default_output()
     server = Server(sr=ST.playback_sr, nchnls=2, duplex=0, buffersize=1024, audio="portaudio")
     server.setOutputDevice(dev)
     server.boot()
@@ -171,7 +177,7 @@ def boot_audio():
 
 
 def _write_temp_wav(audio, sr):
-    """Write float64 audio to a 16-bit mono WAV and return the path."""
+    """Write float64 mono audio to a 16-bit mono WAV and return the path."""
     fd, path = tempfile.mkstemp(suffix=".wav", prefix="ligo_")
     os.close(fd)
     pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
@@ -183,8 +189,12 @@ def _write_temp_wav(audio, sr):
     return path
 
 
+PAN_SIG = None   # SigTo for smooth panning transitions
+
+
 def start_playback():
-    """Process strain and start playing through pyo."""
+    """Process strain and start playing through pyo with stereo panning."""
+    global PAN_SIG
     stop_playback()
 
     audio = process_strain()
@@ -194,18 +204,21 @@ def start_playback():
 
     spd = speed_from_slider(ST.speed)
 
-    # Write to temp WAV — avoids loading millions of samples into a Python list
+    # Write mono WAV — pyo's Pan handles stereo distribution
     ST._wav_path = _write_temp_wav(audio, ST.playback_sr)
 
     # SfPlayer streams from file, handles large datasets efficiently
     ST.reader = SfPlayer(ST._wav_path, speed=spd, loop=True, mul=0.9 * VOL_SIG)
+
+    # Stereo panning: Pan takes mono input → 2-channel stereo output
+    # pan=0.0 hard left, 0.5 center, 1.0 hard right
+    PAN_SIG = SigTo(value=ST.pan, time=0.08, init=ST.pan)
     reverb_amt = ST.reverb_mix
     dry = ST.reader * (1.0 - reverb_amt * 0.5)
     wet = Freeverb(ST.reader, size=0.88, damp=0.5, bal=1.0, mul=reverb_amt * 0.6)
-    dry.out(0)   # left
-    dry.out(1)   # right
-    wet.out(0)
-    wet.out(1)
+
+    # Pan both dry and wet signals to stereo field
+    ST.panner = Pan(dry + wet, outs=2, pan=PAN_SIG, spread=0.1).out()
 
     ST.play_duration = len(audio) / ST.playback_sr / spd
     ST.play_start = time.time()
@@ -213,6 +226,12 @@ def start_playback():
 
 
 def stop_playback():
+    if ST.panner:
+        try:
+            ST.panner.stop()
+        except Exception:
+            pass
+    ST.panner = None
     if ST.reader:
         try:
             ST.reader.stop()
@@ -351,6 +370,10 @@ def draw(screen, fonts):
     sy += gap
     SLIDERS.append(draw_slider(screen, small,
         f"REVERB", sy, ST.reverb_mix, ACCENT3, "reverb"))
+    sy += gap
+    pan_label = "L" if ST.pan < 0.4 else ("R" if ST.pan > 0.6 else "C")
+    SLIDERS.append(draw_slider(screen, small,
+        f"PAN  ({pan_label}  {ST.pan:.2f})", sy, ST.pan, (255, 200, 80), "pan"))
     sy += gap
     lo_hz = bp_low_from_slider(ST.bp_low_norm)
     SLIDERS.append(draw_slider(screen, small,
@@ -500,6 +523,11 @@ def main():
                     ST.speed = val
                 elif ST.dragging == "reverb":
                     ST.reverb_mix = val
+                elif ST.dragging == "pan":
+                    ST.pan = val
+                    if PAN_SIG:
+                        PAN_SIG.time = 0.05
+                        PAN_SIG.setValue(val)
                 elif ST.dragging == "bp_low":
                     ST.bp_low_norm = val
                 elif ST.dragging == "bp_high":
