@@ -1,0 +1,65 @@
+__pycache__/
+*.pyc
+.venv/
+*.wav
+*.log
+
+# Virtual envs
+coqui-env
+ollama-env
+venv/
+
+# OS / editor
+.Xauthority
+.bash_history
+.bash_logout
+.bashrc
+.profile
+.sudo_as_admin_successful
+.cache/
+.config/
+.dotnet/
+.face
+.festival_history
+.gitconfig
+.local/
+.ollama/
+.pki/
+.python_history
+.ssh/
+.wget-hsts
+.xsession-errors*
+Desktop/
+Downloads/
+Music/
+Pictures/
+Public/
+Templates/
+Videos/
+Documents/
+snap/
+
+# VS Code cache
+.vscode/extensions/
+
+# Swap files
+*.swp
+
+# Misc artifacts
+packages.microsoft.gpg
+=3.6.0,
+=3.7.0,
+=3.9.0,
+dada-sonifier/
+tinyllama-gui/
+
+# pip constraint fragments
+pyttsx3
+random
+time
+
+# Backup timestamps (keep generate_sound.py, ignore dated copies)
+generate_sound_2*.py
+generate_sound_backup*.py
+generate_sound_v2*.py
+src/generate_sound.py.bak.*

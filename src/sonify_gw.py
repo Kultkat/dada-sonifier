@@ -57,7 +57,7 @@ def load_gw_strain(path, start_sec=None, duration_sec=None):
                 best_start, best_len = run_start, len(good) - run_start
             start_sec = best_start
             if duration_sec is None:
-                duration_sec = min(best_len, 60)  # default: 60s max
+                duration_sec = best_len  # use full good segment
             print(f"  Auto-selected good segment: offset={start_sec}s, duration={duration_sec}s")
         elif duration_sec is None:
             duration_sec = 30

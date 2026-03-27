@@ -4,10 +4,19 @@
     {
       "label": "Run Sound Engine",
       "type": "shell",
-      "command": "python src/generate_sound.py",
+      "command": "./run.sh",
       "group": {
         "kind": "build",
         "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Run Sound Engine (logged)",
+      "type": "shell",
+      "command": "./run.sh",
+      "options": {
+        "cwd": "${workspaceFolder}"
       },
       "problemMatcher": []
     }
