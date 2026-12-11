@@ -140,35 +140,71 @@ def split_thinking(raw):
     return answer.strip(), thinking.strip()
 
 
+def _stream(body, timeout, think_limit):
+    """POST a streaming chat request. Returns (answer_raw, reasoning, model_id, cut).
+    cut=True means we stopped it because it was still reasoning after think_limit seconds.
+    Raises urllib errors."""
+    req = urllib.request.Request(
+        _state["url"] + "/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    content, reasoning, model_id = [], [], body["model"]
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:                                   # server-sent events, one per line
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            model_id = chunk.get("model", model_id)
+            delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+            reasoning.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
+            content.append(delta.get("content") or "")
+            text_so_far = "".join(content)
+            still_thinking = not text_so_far.strip() or (
+                "<think>" in text_so_far and "</think>" not in text_so_far)
+            if think_limit and still_thinking and time.time() - t0 > think_limit:
+                return "".join(content), "".join(reasoning), model_id, True
+            if time.time() - t0 > timeout:
+                break
+    return "".join(content), "".join(reasoning), model_id, False
+
+
 def chat(role, messages, max_tokens=None, temperature=None, timeout=None):
-    """Send a chat request. Never raises; returns Reply(ok=False) on failure."""
+    """Send a chat request. Never raises; returns Reply(ok=False) on failure.
+
+    Thinking models may reason for up to DADA_THINK_SECONDS (default 15 s);
+    if they are still thinking then, the request is stopped and asked again
+    with reasoning switched off. The reasoning so far is kept (for the murmur).
+    """
     model = pick_model(role)
     if not model:
         return Reply()
     if timeout is None:
         timeout = 180 if role == "code" else 90
     t0 = time.time()
-    budget = max_tokens
-    if budget and model in _thinking_models:
-        budget = max(budget, THINKING_BUDGET)   # this model reasons before answering
     effort = REASONING_EFFORT.get(role, "")
-    all_thinking = ""
+    # Always leave room for reasoning: the answer length is limited by the prompt.
+    budget = (max_tokens + THINKING_BUDGET) if max_tokens else None
+    all_thinking, model_id = "", model
     for attempt in range(4):
-        body = {"model": model, "messages": messages, "stream": False}
+        body = {"model": model, "messages": messages, "stream": True}
         if budget:
             body["max_tokens"] = budget
         if temperature is not None:
             body["temperature"] = temperature
         if effort and model not in _no_effort_models:
             body["reasoning_effort"] = effort   # how long "thinking" models may think
-        req = urllib.request.Request(
-            _state["url"] + "/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
+        limit = THINK_SECONDS if effort != "none" else 0
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = json.loads(r.read().decode("utf-8"))
+            raw, extra, model_id, cut = _stream(body, timeout, limit)
         except urllib.error.HTTPError as e:
             if e.code == 400 and "reasoning_effort" in body:   # server doesn't know it: retry without
                 _no_effort_models.add(model)
@@ -178,33 +214,31 @@ def chat(role, messages, max_tokens=None, temperature=None, timeout=None):
         except Exception:
             _state["checked"] = 0.0  # re-detect next time (server may have restarted)
             return Reply(seconds=time.time() - t0, model=model)
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message", {}) or {}
-        answer, thinking = split_thinking(msg.get("content") or "")
-        # some servers (LM Studio, Ollama) return reasoning in a separate field
-        extra = msg.get("reasoning_content") or msg.get("reasoning") or ""
-        if extra:
-            thinking = (str(extra).strip() + " " + thinking).strip()
+        answer, thinking = split_thinking(raw)
+        if extra.strip():
+            thinking = (extra.strip() + " " + thinking).strip()
         if thinking:
             _thinking_models.add(model)
-            all_thinking = thinking   # keep the reasoning even if a later retry skips it
-        if answer:
+            all_thinking = (all_thinking + " " + thinking).strip()
+        if answer and not cut:
             break
-        # Ran out of tokens while still thinking? Retry once with room to answer.
-        if thinking and budget and budget < THINKING_BUDGET:
-            budget = THINKING_BUDGET
-            continue
-        # Still no answer: last resort, ask again with reasoning switched off.
-        if thinking and effort != "none" and model not in _no_effort_models:
+        # Thought too long (or no answer): ask again without reasoning
+        if effort != "none" and model not in _no_effort_models:
             effort = "none"
             continue
+        # Empty right after a cut-off: the server may still be cancelling. Wait, try once more.
+        if not answer and attempt < 3 and time.time() - t0 < timeout:
+            time.sleep(1.0)
+            continue
         break
-    return Reply(text=answer, thinking=thinking or all_thinking, seconds=time.time() - t0,
-                 model=data.get("model", model), ok=bool(answer))
+    return Reply(text=answer, thinking=all_thinking, seconds=time.time() - t0,
+                 model=model_id, ok=bool(answer))
 
 
-# Models seen producing reasoning get a bigger token budget automatically.
+# Extra tokens allowed for reasoning on top of the answer.
 THINKING_BUDGET = int(os.environ.get("DADA_THINKING_TOKENS", "2048"))
+# Seconds a model may think before it is asked again without reasoning (live playing!)
+THINK_SECONDS = float(os.environ.get("DADA_THINK_SECONDS", "15"))
 _thinking_models = set()
 
 # How much "thinking" models may reason, per role (none / low / medium / high, or "" = model default).
