@@ -105,6 +105,18 @@ ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may hav
 SPEAK_INPUT = os.environ.get("DADA_SPEAK_INPUT", "1") != "0"
 # Voice effect amount: 0 = dry, 1 = default (clear), 2 = wild
 VOICE_FX = float(os.environ.get("DADA_VOICE_FX", "1"))   # FX slider: 0 dry .. 2 wild
+LLM_BUSY = {"n": 0, "since": 0.0}   # model requests running now (for the violet ring)
+
+class _llm_busy:
+    """with _llm_busy(): ... marks the time the model is working."""
+    def __enter__(self):
+        if LLM_BUSY["n"] == 0:
+            LLM_BUSY["since"] = time.time()
+        LLM_BUSY["n"] += 1
+    def __exit__(self, *exc):
+        LLM_BUSY["n"] = max(0, LLM_BUSY["n"] - 1)
+        return False
+
 VOICES_SPEAKING = [0]   # how many spoken voices play right now (for the blue ring)
 LAST_FX = [[]]   # effects the last spoken phrase switched on (shown next to the FX slider)
 tts_lock = threading.Lock()   # one speech rendering at a time (user voice + model voice)
@@ -1135,7 +1147,8 @@ def design_and_play_sound(prompt, dur=3.0, freq_range=(200, 600), layer=None, fa
                 {"role": "user", "content": prompt + "\n\n" + PYO_CHEATSHEET}]
     error = "no reply"
     for attempt in range(2):
-        r = llm_backend.chat("code", messages, max_tokens=900, temperature=0.6)
+        with _llm_busy():
+            r = llm_backend.chat("code", messages, max_tokens=900, temperature=0.6)
         if not r.ok:
             error = f"no reply from {r.model or 'model'}"
             break
@@ -1320,7 +1333,7 @@ Keep responses SHORT (under 50 words). Be conversational and engaging."""
                 # Request SHORT conversational response. While the model works,
                 # the drone rises (latency is audible); it settles when the reply arrives.
                 last_ollama_response = f"… {LLM_TALK_MODEL} is thinking …"
-                with _WaitingTension():
+                with _WaitingTension(), _llm_busy():
                     r = llm_backend.chat("talk", messages, max_tokens=80, temperature=0.85)
                 if not r.ok:
                     last_ollama_response = f"⚠️ no reply from {r.model or 'the model'} ({r.seconds:.0f}s)"
@@ -1531,8 +1544,14 @@ voice_muted = False
 dragging = None
 running = True
 
-# Ring colours = slider colours
-RING_COLORS = {"drone": (255,180,0), "sem": (255,80,140), "proc": (0,255,200), "voice": (140,200,240)}
+# Ring colours = slider colours (LLM thinking: violet; CPU: green -> yellow -> red)
+RING_COLORS = {"drone": (255,180,0), "sem": (255,80,140), "proc": (0,255,200),
+               "voice": (140,200,240), "llm": (130,90,255)}
+
+def cpu_color(cpu_pct):
+    """green at 0 %, yellow at 50 %, red at 100 %"""
+    t = max(0.0, min(1.0, cpu_pct / 100.0))
+    return (int(255 * min(1.0, 2 * t)), int(255 * min(1.0, 2 * (1 - t))), 40)
 
 def layer_counts():
     """How many sounds each layer plays right now."""
@@ -1543,33 +1562,57 @@ def layer_counts():
             n[g["layer"]] += 1
     return n
 
+def llm_seconds():
+    return time.time() - LLM_BUSY["since"] if LLM_BUSY["n"] else 0.0
+
 def ring_sizes():
     """(layer, radius in pixels, colour) - the formulas the legend explains."""
     n = layer_counts()
     sem, proc = float(SEMANTIC_MUL.value), float(PROCESS_MUL.value)
+    secs = llm_seconds()
+    llm_r = min(230, 30 + 8 * secs) * (1 + 0.06 * math.sin(time.time() * 5)) if secs else 0  # pulses
     return [
         ("drone", 30 + 90 * float(DRONE_MUL.value), RING_COLORS["drone"]),
+        ("llm",   llm_r, RING_COLORS["llm"]),
         ("sem",   min(230, 22 * n["sem"] * sem), RING_COLORS["sem"]),
         ("proc",  min(230, 22 * n["proc"] * proc), RING_COLORS["proc"]),
         ("voice", min(230, 70 * VOICES_SPEAKING[0] * float(VOICE_MUL.value)), RING_COLORS["voice"]),
     ]
 
+def draw_light_ring(center, radius, color):
+    """A disc of coloured LIGHT: bright, solid rim fading to a faint centre.
+    Added (not painted) onto the screen, so overlaps mix into new colours
+    (pink + turquoise -> light violet, orange + turquoise -> pale green ...)."""
+    r = int(radius)
+    if r < 2:
+        return
+    surf = pygame.Surface((2 * r + 2, 2 * r + 2))
+    surf.fill((0, 0, 0))                                   # black adds nothing
+    c = (r + 1, r + 1)
+    rim = max(4, min(26, r // 3))
+    steps = 16
+    for k in range(steps + 1):                             # from the rim inwards
+        t = k / steps
+        level = 0.85 - 0.62 * t                            # 85 % at the edge -> 23 % inside
+        pygame.draw.circle(surf, tuple(int(v * level) for v in color), c, r - int(rim * t))
+    screen.blit(surf, (center[0] - r - 1, center[1] - r - 1), special_flags=pygame.BLEND_ADD)
+
 def draw_legend(x, y, cpu_pct):
     """Colour legend with live numbers, under the CPU line."""
     n = layer_counts()
+    secs = llm_seconds()
     rows = [
-        ("drone", f"DRONE        level {float(DRONE_MUL.value):.2f}  (slider, scenes, rises while the model thinks)"),
-        ("sem",   f"YOUR WORDS   {n['sem']} sounds playing  x slider {float(SEMANTIC_MUL.value):.2f}"),
-        ("proc",  f"MODEL        {n['proc']} sounds playing  x slider {float(PROCESS_MUL.value):.2f}"),
-        ("voice", f"VOICE        {VOICES_SPEAKING[0]} speaking  x slider {float(VOICE_MUL.value):.2f}"),
-        (None,    f"grey line    CPU {cpu_pct:.0f}%"),
+        ("drone", f"DRONE          level {float(DRONE_MUL.value):.2f}  (slider, scenes, rises while the model thinks)"),
+        ("llm",   f"LLM THINKING   {secs:.0f} s" + ("  (model is working)" if secs else "  (idle)")),
+        ("sem",   f"YOUR WORDS     {n['sem']} sounds playing  x slider {float(SEMANTIC_MUL.value):.2f}"),
+        ("proc",  f"MODEL SOUNDS   {n['proc']} sounds playing  x slider {float(PROCESS_MUL.value):.2f}"),
+        ("voice", f"VOICE          {VOICES_SPEAKING[0]} speaking  x slider {float(VOICE_MUL.value):.2f}"),
+        ("cpu",   f"CPU ring       {cpu_pct:.0f}%  (green -> yellow -> red)"),
     ]
     for i, (layer, text) in enumerate(rows):
         yy = y + i * 18
-        if layer:
-            pygame.draw.circle(screen, RING_COLORS[layer], (x + 6, yy + 8), 6)
-        else:
-            pygame.draw.circle(screen, (150,150,160), (x + 6, yy + 8), 6, width=1)
+        col = cpu_color(cpu_pct) if layer == "cpu" else RING_COLORS[layer]
+        pygame.draw.circle(screen, col, (x + 6, yy + 8), 6, width=(2 if layer == "cpu" else 0))
         screen.blit(small.render(text, True, (200,200,200)), (x + 18, yy))
 
 def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
@@ -1582,10 +1625,8 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     center = (WIDTH//2, HEIGHT//3)
     for layer, radius, color in ring_sizes():
         if radius > 0:
-            surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-            pygame.draw.circle(surf, color + (76,), center, int(radius))   # 30 % opacity
-            screen.blit(surf, (0, 0))
-    pygame.draw.circle(screen, (150,150,160), center, int(40 + cpu_pct * 2), width=1)
+            draw_light_ring(center, radius, color)
+    pygame.draw.circle(screen, cpu_color(cpu_pct), center, int(40 + cpu_pct * 2), width=3)
 
     # Audio test button
     btn_color = (50,100,120)
