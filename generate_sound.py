@@ -29,7 +29,11 @@ from datetime import datetime
 
 # ensure virtualenv active; user should activate manually
 # import audio and gui libraries
+os.environ.setdefault("PYO_GUI_WX", "0")   # pyo's own GUI is not used: skip the WxPython warning
 try:
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):   # hide pyo's "no WxPython/Tkinter" notice
+        import pyo as _pyo_quiet_import
     from pyo import Server, pa_list_devices, pa_get_default_output, SigTo, Sine, Biquad, Noise, Mix, SfPlayer, Pan, Delay, Freeverb, Fader, FM, SuperSaw, Blit, sndinfo, Harmonizer, Disto, LFO
 except Exception as e:
     # Provide actionable instructions instead of a raw traceback
@@ -75,18 +79,23 @@ def log(msg):
 
 log("Starting Semantic Dada Sonifier v21")
 
-# optional ollama
-try:
-    import ollama
-    OLLAMA_AVAILABLE = True
-    log("✓ Ollama import successful - LLM features enabled")
-except Exception as e:
-    OLLAMA_AVAILABLE = False
-    log(f"✗ Ollama import failed: {e} - LLM features disabled, using heuristics only")
+# Local language model: any OpenAI-compatible server (LM Studio, Ollama, ...).
+# Model-independent: whatever model the machine has loaded is used and sonified.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import llm_backend
+OLLAMA_AVAILABLE = llm_backend.available()   # name kept for compatibility: "an LLM is reachable"
+LLM_TALK_MODEL = llm_backend.pick_model("talk") or ""
+log(f"LLM: {llm_backend.describe()}")
+if not OLLAMA_AVAILABLE:
+    log("✗ No local LLM server reachable - using heuristics only (start LM Studio's server or Ollama)")
+
+# A stable number derived from the model name: each machine/model gets its own colour
+import hashlib
+MODEL_SEED = int(hashlib.md5(LLM_TALK_MODEL.encode("utf-8")).hexdigest(), 16) if LLM_TALK_MODEL else random.randint(0, 10**9)
 
 # CODELLAMA STAGE 2: Intelligent sound design (takes 10-30s but worth it!)
-# Set to False to skip CodeLlama analysis (keeps TTS and sonification)
-CODELLAMA_ENABLED = False  # DISABLED - Single voice response only (no feedback loop)
+# Set DADA_STAGE2=1 to let the code model design extra synths for every input
+CODELLAMA_ENABLED = os.environ.get("DADA_STAGE2", "0") == "1"
 log(f"CodeLlama Stage 2: {'ENABLED (slow but intelligent)' if CODELLAMA_ENABLED else 'DISABLED (faster response)'}")
 
 # CHORD GENERATION: Toggle LLM response sonification (can cause buffer underruns)
@@ -95,9 +104,53 @@ ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may hav
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
 COQUI_TTS = False
+
+class _MacSayEngine:
+    """macOS stand-in for pyttsx3, built on the system `say` command.
+
+    pyttsx3 on macOS writes empty WAV files when called from a background
+    thread (which is how the sonifier uses it). `say` is thread-safe, offline,
+    and has many English voices. Same methods as pyttsx3, so the rest of the
+    program (voice buttons, rotation) works unchanged.
+    """
+    class _Voice:
+        def __init__(self, name, lang):
+            self.id = name; self.name = name; self.languages = [lang]
+
+    def __init__(self):
+        self._props = {"rate": 120, "volume": 1.0, "voice": None}
+        self._jobs = []
+        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=20).stdout
+        self._voices = []
+        for line in out.splitlines():
+            m = re.match(r"^(.+?)\s+([a-z]{2,3}_[A-Za-z0-9]+)\s+#", line)
+            if m:
+                self._voices.append(self._Voice(m.group(1).strip(), m.group(2)))
+
+    def setProperty(self, key, value):
+        self._props[key] = value
+
+    def getProperty(self, key):
+        return self._voices if key == "voices" else self._props.get(key)
+
+    def save_to_file(self, text, filename):
+        self._jobs.append((text, filename))
+
+    def runAndWait(self):
+        jobs, self._jobs = self._jobs, []
+        for text, filename in jobs:
+            cmd = ["say", "-r", str(int(self._props.get("rate") or 120)),
+                   "--file-format=WAVE", "--data-format=LEI16@48000", "-o", filename]
+            if self._props.get("voice"):
+                cmd[1:1] = ["-v", str(self._props["voice"])]
+            subprocess.run(cmd + ["--", text], capture_output=True, timeout=120)
+
 try:
-    import pyttsx3
-    tts_engine = pyttsx3.init()
+    if sys.platform == "darwin":
+        tts_engine = _MacSayEngine()
+    else:
+        import pyttsx3
+        tts_engine = pyttsx3.init()
     # Configure for whisper mode: slow rate, low volume
     tts_rate = 120  # Slower (default ~200)
     tts_engine.setProperty('rate', tts_rate)
@@ -121,19 +174,21 @@ try:
         log("⚠️ No English voices found, using all available voices")
         tts_voices = all_voices
     
-    tts_current_voice = 0  # Start with first English voice
+    # Start voice depends on the model name, so each machine/model has its own voice
+    tts_current_voice = MODEL_SEED % len(tts_voices) if tts_voices else 0
     if len(tts_voices) > 0:
         tts_engine.setProperty('voice', tts_voices[tts_current_voice].id)
         log(f"✓ Using voice: {tts_voices[tts_current_voice].name}")
     
     PYTTSX3 = True
-    log(f"✓ pyttsx3 enabled - {len(tts_voices)} English voices (from {len(all_voices)} total)")
+    _tts_kind = "macOS say" if sys.platform == "darwin" else "pyttsx3"
+    log(f"✓ TTS ({_tts_kind}) enabled - {len(tts_voices)} English voices (from {len(all_voices)} total)")
 except Exception as e:
     PYTTSX3 = False
     tts_voices = []
     tts_current_voice = 0
     log(f"✗ pyttsx3 not available: {e}")
-print(f"TTS: {'pyttsx3 with {0} English voices'.format(len(tts_voices)) if PYTTSX3 else 'disabled'}", flush=True)
+print(f"TTS: {'{0} English voices'.format(len(tts_voices)) if PYTTSX3 else 'disabled'}", flush=True)
 
 # -------------------------
 # Boot pyo server (must be before creating audio objects)
@@ -152,34 +207,43 @@ def boot_server_try():
     except Exception:
         devs = []
         default_idx = None
-    # Use PortAudio device 13 (pulse) for actual speaker output
-    # Device 9 is HDMI, Device 13 is pulse, Device 17 is dmix
-    portaudio_device = 13  # pulse device for speakers
     # Massive buffer + high latency = pre-buffered audio that survives CPU spikes
-    server_kwargs = {"sr": 48000, "buffersize": 8192}
-    attempts = [
-        ("portaudio", portaudio_device, 2),  # Force pulse (speakers), stereo
-        ("portaudio", 17, 2),                # Try dmix device, stereo
-        ("portaudio", 9, 2),                 # Try HDMI as fallback
-        ("alsa", "default", 2),             # ALSA default stereo
-        ("alsa", "default", 1),             # ALSA default mono
-        ("offline", None, 2),                # Offline mode as last resort (no audio)
-    ]
+    # (override with DADA_BUFSIZE, e.g. 2048 for less latency)
+    server_kwargs = {"sr": 48000, "buffersize": int(os.environ.get("DADA_BUFSIZE", "8192"))}
+    # Optional: DADA_AUDIO_DEVICE=<PortAudio index> picks a specific output (e.g. an audio interface)
+    env_dev = os.environ.get("DADA_AUDIO_DEVICE")
+    env_dev = int(env_dev) if env_dev and env_dev.isdigit() else None
+    if sys.platform == "darwin":
+        # macOS: PortAudio with the system default output (follows the Sound settings).
+        # pyo's own "coreaudio" backend crashes intermittently on Apple Silicon, so it is last.
+        attempts = [
+            ("portaudio", env_dev, 2),
+            ("coreaudio", None, 2),
+            ("offline", None, 2),
+        ]
+    else:
+        # Linux workstation (PipeWire/ALSA): Device 9 is HDMI, 13 is pulse, 17 is dmix
+        attempts = [
+            ("portaudio", env_dev if env_dev is not None else 13, 2),  # pulse (speakers), stereo
+            ("portaudio", 17, 2),                # Try dmix device, stereo
+            ("portaudio", 9, 2),                 # Try HDMI as fallback
+            ("alsa", "default", 2),             # ALSA default stereo
+            ("alsa", "default", 1),             # ALSA default mono
+            ("offline", None, 2),                # Offline mode as last resort (no audio)
+        ]
 
     for backend, device, nchnls in attempts:
         try:
             # Add sr and buffersize for better compatibility
             s = Server(audio=backend, nchnls=nchnls, duplex=0, **server_kwargs)
+            # The sonifier uses no MIDI. Initialising it (PortMidi -> CoreMIDI)
+            # crashes the whole program on current macOS, so switch it off.
+            s.deactivateMidi()
             # device: int for PortAudio index, or string for ALSA name
-            if backend == "portaudio":
-                try:
-                    s.setOutputDevice(portaudio_device)
-                    log(f"setOutputDevice({portaudio_device}) succeeded for portaudio")
-                except Exception as e:
-                    log(f"setOutputDevice({portaudio_device}) failed: {e}")
-            elif device is not None:
+            if device is not None:
                 try:
                     s.setOutputDevice(device)
+                    log(f"setOutputDevice({device}) succeeded for {backend}")
                 except Exception as e:
                     log(f"setOutputDevice({device}) failed: {e}")
             s.boot()
@@ -387,7 +451,7 @@ fade_env = Fader(fadein=20.0, fadeout=0.1, dur=999999).play()
 
 # Multiple detuned oscillators with random ratios for MORE PRESENCE
 # GLOBAL STATE for drone evolution
-drone_base_freq = random.uniform(38.0, 48.0)  # Slightly higher for more presence
+drone_base_freq = 38.0 + (MODEL_SEED % 1000) / 100.0  # 38-48 Hz, chosen by the model's name
 drone_oscillators = []
 drone_lfos = []
 drone_sigs = []  # SigTo objects for smooth frequency transitions
@@ -762,17 +826,17 @@ def analyze_text_for_effects(text):
     """Analyze entire text to determine which effects to apply (simplified)
     Returns a single effect profile for the whole sentence"""
     t = text.upper()
-    # Count letter occurrences
-    e_count = t.count('E')
-    a_count = t.count('A')
-    o_count = t.count('O')
-    i_count = t.count('I')
-    
+    letters = max(1, sum(1 for c in t if c.isalpha()))
+    # A vowel switches its effect on when it is MORE frequent than in average
+    # English text, so every sentence gets its own combination of effects.
+    usual = {'E': 0.127, 'A': 0.082, 'O': 0.075, 'I': 0.070}
+    rich = {v: t.count(v) / letters > usual[v] for v in usual}
+
     effects = {
-        'echo': e_count > 2,          # Moderate echo if many E's
-        'reverb': o_count > 2,        # Extra reverb if many O's
-        'vibrato': a_count > 3,       # Slight vibrato if many A's
-        'pitch_shift': i_count > 2,   # Subtle pitch shift if many I's
+        'echo': rich['E'],          # echo if E-rich
+        'reverb': rich['O'],        # extra reverb if O-rich
+        'vibrato': rich['A'],       # vibrato if A-rich
+        'pitch_shift': rich['I'],   # pitch-shifted ghost voice if I-rich
     }
     return effects
 
@@ -787,27 +851,36 @@ def play_tts_wav_via_pyo(filepath, route_through_fx=True, text_effects=None):
         dur = info[1]  # duration in seconds
         log(f"[TTS] WAV file duration: {dur:.2f}s")
         
+        fx = text_effects or {}
+        # A -> vibrato: gently wobble the playback speed
+        speed = Sine(freq=5.5, mul=0.012, add=1.0) if fx.get('vibrato') else 1.0
         # Create SfPlayer with proper volume
-        sf = SfPlayer(filepath, speed=1.0, loop=False, mul=0.7)
-        
-        # Route through mixer control
-        sf_mixed = sf * PROCESS_MUL * MASTER_MUL
-        
+        sf = SfPlayer(filepath, speed=speed, loop=False, mul=0.7)
+
+        # Route through the VOICE slider (was PROCESS by mistake, so VOICE did nothing)
+        sf_mixed = sf * VOICE_MUL * MASTER_MUL
+        # I -> pitch shift: add a ghost voice a fifth below
+        if fx.get('pitch_shift'):
+            sf_mixed = sf_mixed + Harmonizer(sf_mixed, transpo=-7, feedback=0.1, mul=0.35)
+
         # Add beautiful effects - keep it simple and stable
         if route_through_fx:
-            # Subtle delay for spaciousness (no feedback loop!)
-            dly = Delay(sf_mixed, delay=[0.25, 0.35], feedback=0.2, maxdelay=1, mul=0.15)
-            
-            # Rich reverb for beauty
-            rev = Freeverb(sf_mixed + dly, size=0.85, damp=0.6, bal=0.35)
-            
-            # Output ONLY the reverb (contains dry+wet mix via bal parameter)
-            rev.out()
-            
-            log(f"[TTS] Started playback with effects, waiting {dur:.2f}s...")
+            # E -> echo: longer, more repeating delay
+            fb, dmul = (0.45, 0.3) if fx.get('echo') else (0.2, 0.15)
+            dly = Delay(sf_mixed, delay=[0.25, 0.35], feedback=fb, maxdelay=1, mul=dmul)
+
+            # O -> reverb: bigger, wetter room
+            size, bal = (0.95, 0.55) if fx.get('reverb') else (0.85, 0.35)
+            rev = Freeverb(sf_mixed + dly, size=size, damp=0.6, bal=bal)
+
+            # Output ONLY the reverb (contains dry+wet mix via bal parameter).
+            # TTS files are mono: mix(2) sends them to both speakers, not only the left.
+            out_obj = rev.mix(2).out()
+
+            log(f"[TTS] Started playback with effects {[k for k, v in fx.items() if v]}, waiting {dur:.2f}s...")
         else:
             # Direct output if effects disabled
-            sf_mixed.out()
+            out_obj = sf_mixed.mix(2).out()
             log(f"[TTS] Started playback (dry), waiting {dur:.2f}s...")
         
         # Wait for playback to finish naturally
@@ -827,16 +900,12 @@ def tts_worker_then_play(text, route_fx=True):
         log(f"[TTS] Processing full sentence: '{text[:60]}...'")
         log(f"[TTS] Effect profile: {effects}")
         
-        # Create temporary WAV file for ENTIRE sentence
-        tts_wav = os.path.join(os.getcwd(), "tts_temp_sentence.wav")
-        
-        # Remove old file if exists
-        if os.path.exists(tts_wav):
-            os.remove(tts_wav)
-        
-        # Generate TTS for FULL SENTENCE at once
-        tts_engine.save_to_file(text, tts_wav)
-        tts_engine.runAndWait()
+        # Create a unique temporary WAV file for ENTIRE sentence (replies may overlap)
+        fd, tts_wav = tempfile.mkstemp(prefix="dada_tts_", suffix=".wav")
+        os.close(fd); os.remove(tts_wav)
+
+        # Generate TTS for FULL SENTENCE at once, with the next voice in the rotation
+        synthesize_tts_to_wav(text, tts_wav, rate=120)
         
         # Wait for file to be fully written (check in loop with timeout)
         max_wait = 20  # 2 seconds max
@@ -861,35 +930,41 @@ def tts_worker_then_play(text, route_fx=True):
         log(f"✗ [TTS] Error: {e}")
 
 # -------------------------
-# Semantics analyzer (ollama if available, otherwise heuristics)
+# Semantics analyzer (heuristics, optionally an LLM)
 # -------------------------
+def keywords_from_model_text(info, content):
+    """Read tone/speed/octave/scene words out of any model text (in place)."""
+    content = (content or "").lower()
+    if "cold" in content: info["color"]="cold"
+    if "warm" in content: info["color"]="warm"
+    if "industrial" in content or "metal" in content: info["color"]="metal"
+    if "fast" in content: info["speed"]="fast"
+    if "slow" in content: info["speed"]="slow"
+    if "low" in content: info["octave"]="low"
+    if "high" in content: info["octave"]="high"
+    if any(w in content for w in ["sea","ocean","wave"]): info["scene"]="sea"
+    if any(w in content for w in ["forest","tree","leaves"]): info["scene"]="forest"
+    if any(w in content for w in ["machine","engine","factory"]): info["scene"]="industrial"
+    return info
+
 def analyze_semantics(text):
     info = {"color":"neutral","speed":None,"octave":None,"micro":False,"scene":None,"raw":""}
     t = text.lower()
     if "micro" in t or "microtonal" in t:
         info["micro"] = True
-    if OLLAMA_AVAILABLE:
-        try:
-            log(f"[Ollama] Calling semantic analysis for: '{text[:50]}...'")
-            resp = ollama.chat(model="tinyllama:latest", messages=[{"role":"user","content":f"Return short keywords for tone, speed, octave, micro yes/no, scene preference for: {text}"}])
-            content = ""
-            if hasattr(resp, "message") and hasattr(resp.message, "content"):
-                content = resp.message.content.lower()
-            else:
-                content = str(resp).lower()
-            info["raw"] = content
-            log(f"[Ollama] Response: {content[:100]}...")
-            if "cold" in content: info["color"]="cold"
-            if "warm" in content: info["color"]="warm"
-            if "industrial" in content or "metal" in content: info["color"]="metal"
-            if "fast" in content: info["speed"]="fast"
-            if "slow" in content: info["speed"]="slow"
-            if "low" in content: info["octave"]="low"
-            if "high" in content: info["octave"]="high"
-            if "sea" in content: info["scene"]="sea"
-            if "forest" in content: info["scene"]="forest"
-        except Exception as e:
-            log(f"✗ Ollama analyze failed: {e}")
+    # Separate LLM analysis call before playing is opt-in (DADA_LLM_ANALYZE=1):
+    # with big or "thinking" models it would delay the first sound by 10-30 s.
+    # By default the model's Stage 1 reply is scanned instead (see keywords_from_model_text).
+    if OLLAMA_AVAILABLE and os.environ.get("DADA_LLM_ANALYZE") == "1":
+        log(f"[LLM] Calling semantic analysis for: '{text[:50]}...'")
+        r = llm_backend.chat("talk", [{"role":"user","content":f"Return short keywords for tone, speed, octave, micro yes/no, scene preference for: {text}"}],
+                             max_tokens=60, timeout=30)
+        if r.ok:
+            info["raw"] = r.text.lower()
+            log(f"[LLM] Analysis ({r.seconds:.1f}s): {info['raw'][:100]}...")
+            keywords_from_model_text(info, info["raw"])
+        else:
+            log("✗ LLM analyze failed - using heuristics")
     # heuristics fallback if no model or empty response
     if not info["raw"]:
         if any(w in t for w in ["sea","ocean","wave"]): info["scene"]="sea"
@@ -908,6 +983,138 @@ def inhale(short=True):
     # DISABLED: This was causing irregular muting and audio breaking
     # For live concert, continuous sound is better than punctuation silences
     pass  # Do nothing - no muting!
+
+# -------------------------
+# Sonifying the MODEL itself (works with any model)
+# -------------------------
+_SYNTH_SYSTEM = ("You are an expert audio synthesis programmer. "
+                 "Generate clean, working Python code using the pyo library.")
+
+def _extract_code(text):
+    """Pull Python code out of a model reply (with or without ``` fences)."""
+    if "```python" in text:
+        text = text.split("```python")[1].split("```")[0]
+    elif "```" in text:
+        text = text.split("```")[1].split("```")[0]
+    return text.strip()
+
+def _auto_fader(*args, **kwargs):
+    """Fader that starts itself: generated code often forgets .play() -> silence."""
+    return Fader(*args, **kwargs).play()
+
+# The exact pyo subset the model may use. Small models invent methods otherwise.
+PYO_CHEATSHEET = """ALLOWED pyo OBJECTS (exact parameters - nothing else exists, no other methods):
+  Sine(freq=1000, phase=0, mul=1)
+  Blit(freq=100, harms=40, mul=1)                 # bright buzzy (brass, reeds)
+  FM(carrier=100, ratio=0.5, index=5, mul=1)      # bells, metal, brass
+  SuperSaw(freq=100, detune=0.5, bal=0.7, mul=1)  # strings, pads
+  Noise(mul=1)                                    # rain, wind, waves, breath
+  LFO(freq=100, sharp=0.5, type=0, mul=1, add=0)  # type 0 saw, 1 ramp, 2 square, 3 triangle
+  SigTo(value, time=0.025, init=0)                # smooth glide
+  Fader(fadein=0.01, fadeout=0.1, dur=0, mul=1)   # envelope (already started for you)
+  Biquad(input, freq=1000, q=1, type=0, mul=1)    # filter: type 0 lowpass, 1 highpass, 2 bandpass
+  Delay(input, delay=0.25, feedback=0, maxdelay=1, mul=1)
+  Freeverb(input, size=0.5, damp=0.5, bal=0.5, mul=1)
+  Harmonizer(input, transpo=-7, feedback=0, mul=1)
+  Disto(input, drive=0.75, slope=0.5, mul=1)
+Combine with + and * (e.g. (a + b) * env). Any parameter may be another object (Sine(freq=lfo)).
+Do NOT import anything, do NOT create a Server, do NOT call .out() or .play().
+Write exactly one function: def generate_sound(freq=220, dur=2.5, mul=0.12) that RETURNS the final object."""
+
+def _run_generated(code, dur, freq_range, layer):
+    """Execute model-written code and start the sound. Raises on any error."""
+    # 'from pyo import *' would replace the self-starting Fader below
+    code = "\n".join(l for l in code.splitlines()
+                     if not re.match(r"\s*(from\s+pyo\s+import|import\s+pyo)", l))
+    # NOTE: this runs code written by the local model. Only use models you trust.
+    exec_globals = {"pyo": sys.modules[__name__], "Sine": Sine, "Blit": Blit, "FM": FM,
+                    "SuperSaw": SuperSaw, "Noise": Noise, "Biquad": Biquad, "Fader": _auto_fader,
+                    "Freeverb": Freeverb, "Delay": Delay, "Pan": Pan, "LFO": LFO, "SigTo": SigTo,
+                    "Harmonizer": Harmonizer, "Disto": Disto, "Mix": Mix, "random": random, "math": math}
+    exec(code, exec_globals)
+    fn = exec_globals.get("generate_sound")
+    if not callable(fn):
+        raise ValueError("the code has no generate_sound() function")
+    sound_obj = fn(freq=random.uniform(*freq_range), dur=dur, mul=0.12)
+    if sound_obj is None or not hasattr(sound_obj, "out"):
+        raise ValueError("generate_sound() must RETURN a pyo object")
+    out = Pan(sound_obj * layer * MASTER_MUL, pan=random.uniform(0.15, 0.85)).out()
+    # keep references alive for the sound's duration (pyo stops collected objects)
+    _active.append({"voices": [sound_obj, out], "env": None, "end_time": time.time() + dur + 2.0})
+
+def design_and_play_sound(prompt, dur=3.0, freq_range=(200, 600), layer=None, fallback_desc=""):
+    """Ask the code model for a pyo generate_sound() function, run it, play it.
+    If the code fails, the error is sent back once for a repair; if that fails too,
+    a built-in keyword synth plays instead, so something always sounds.
+    Returns (ok, message). Never raises."""
+    layer = layer if layer is not None else SEMANTIC_MUL
+    if not OLLAMA_AVAILABLE:
+        return False, "no LLM server"
+    messages = [{"role": "system", "content": _SYNTH_SYSTEM},
+                {"role": "user", "content": prompt + "\n\n" + PYO_CHEATSHEET}]
+    error = "no reply"
+    for attempt in range(2):
+        r = llm_backend.chat("code", messages, max_tokens=900, temperature=0.6)
+        if not r.ok:
+            error = f"no reply from {r.model or 'model'}"
+            break
+        code = _extract_code(r.text)
+        log(f"[SoundDesign] {r.model} wrote {len(code)} chars of code in {r.seconds:.1f}s"
+            + (" (repair)" if attempt else ""))
+        try:
+            _run_generated(code, dur, freq_range, layer)
+            log(f"[SoundDesign] ✨ playing ({dur:.1f}s)")
+            return True, r.model + (" after repair" if attempt else "")
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+            log(f"[SoundDesign] ✗ generated code failed: {error}")
+            messages += [{"role": "assistant", "content": r.text},
+                         {"role": "user", "content": f"That code fails with: {error}\n"
+                          "Fix it. Use ONLY the allowed objects and parameters. Reply with the code only."}]
+    # Fallback: the classic keyword synth (trumpet -> Blit, rain -> filtered noise, ...)
+    if fallback_desc:
+        log(f"[SoundDesign] falling back to keyword synth for: {fallback_desc}")
+        execute_sound_commands(f"SOUND: {fallback_desc} long")
+        return True, f"keyword synth (model code failed: {error[:40]})"
+    return False, error
+
+def sonify_thinking(thinking_text):
+    """A 'thinking' model's hidden reasoning becomes a quiet, fast, low murmur
+    of chords (every few words), instead of being spoken."""
+    words = [w for w in re.findall(r"[A-Za-z']+", thinking_text) if len(w) > 3]
+    if not words:
+        return
+    step = max(1, len(words) // 16)              # at most ~16 chords
+    picked = words[::step][:16]
+    log(f"[Thinking] Murmuring {len(picked)} of {len(words)} reasoning words")
+    for w in picked:
+        build_and_play_chord(w, color="cold", octave_hint=-1, micro=True, tempo_scale=3.5)
+        time.sleep(0.35)
+
+class _WaitingTension:
+    """While the model is busy, the drone slowly rises and swells;
+    when the answer arrives it settles again. Latency becomes audible."""
+    def __enter__(self):
+        self.t0 = time.time()
+        self.drone_before = float(DRONE_MUL.value)
+        try:
+            for sig in drone_sigs:
+                sig.time = 25.0
+                sig.value = sig.value * (2 ** (3 / 12.0))   # creep up a minor third
+            DRONE_MUL.time = 20.0
+            DRONE_MUL.setValue(min(SLIDER_MAX, self.drone_before * 1.35 + 0.1))
+        except Exception:
+            pass
+        return self
+    def __exit__(self, *exc):
+        try:
+            DRONE_MUL.time = 2.0
+            DRONE_MUL.setValue(self.drone_before)
+            evolve_drone()                                  # resolve to a new place
+        except Exception:
+            pass
+        log(f"[Tension] model answered after {time.time() - self.t0:.1f}s")
+        return False
 
 # -------------------------
 # Top-level semantic sonify (runs in background so GUI stays responsive)
@@ -945,8 +1152,8 @@ def semantic_sonify(text):
             p_env = Fader(fadein=0.004, fadeout=0.08, dur=0.09).play()
             for i in range(min(4, max(1, int(len(tok)/2)))):
                 blip = FM(carrier=random.uniform(180,900), ratio=random.uniform(1.5,3.5), index=random.uniform(3,9), mul=0.02) * p_env
-                Pan(blip * PROCESS_MUL * MASTER_MUL, pan=random.random()).out()
-                _active.append({"voices":[blip], "env": p_env, "end_time": time.time() + 0.8})
+                blip_out = Pan(blip * PROCESS_MUL * MASTER_MUL, pan=random.random()).out()
+                _active.append({"voices":[blip, blip_out], "env": p_env, "end_time": time.time() + 0.8})
                 time.sleep(0.03)
         build_and_play_chord(tok, color=info.get("color","neutral"), octave_hint=(1 if info.get("octave")=="high" else (-1 if info.get("octave")=="low" else 0)), micro=micro, tempo_scale=tempo_scale)
         time.sleep(0.12)
@@ -954,7 +1161,7 @@ def semantic_sonify(text):
     # if Ollama available, get response AND let it generate sounds!
     if OLLAMA_AVAILABLE:
         try:
-            global last_ollama_response
+            global last_ollama_response, last_model_info
             
             # SMART ROUTING: Detect if user wants custom sound design
             sound_design_triggers = [
@@ -1000,56 +1207,14 @@ Requirements:
 
 Generate ONLY the Python function code, no explanations or markdown."""
 
-                try:
-                    resp = ollama.chat(
-                        model="codellama:7b",
-                        messages=[
-                            {"role": "system", "content": "You are an expert audio synthesis programmer. Generate clean, working Python code using the pyo library."},
-                            {"role": "user", "content": design_prompt}
-                        ]
-                    )
-                    
-                    code = resp.message.content if hasattr(resp, 'message') else str(resp)
-                    log(f"[CodeLlama] ✓ Got code ({len(code)} chars)")
-                    
-                    # Clean up code
-                    if "```python" in code:
-                        code = code.split("```python")[1].split("```")[0]
-                    elif "```" in code:
-                        code = code.split("```")[1].split("```")[0]
-                    code = code.strip()
-                    
-                    # Execute the generated code to get the function
-                    exec_globals = {"pyo": sys.modules[__name__], "Sine": Sine, "Blit": Blit, "FM": FM, 
-                                   "SuperSaw": SuperSaw, "Noise": Noise, "Biquad": Biquad, "Fader": Fader,
-                                   "Freeverb": Freeverb, "Delay": Delay, "Pan": Pan, "LFO": LFO, "random": random}
-                    exec(code, exec_globals)
-                    
-                    # Get the generated function
-                    if "generate_sound" in exec_globals:
-                        generate_func = exec_globals["generate_sound"]
-                        log(f"[CodeLlama] ✓ Function loaded, generating sound...")
-                        
-                        # Generate and play the sound through SEMANTIC layer
-                        freq = random.uniform(200, 600)
-                        sound_obj = generate_func(freq=freq, dur=3.0, mul=0.12)
-                        # Route through SEMANTIC_MUL (not PROCESS) for AI-generated sounds
-                        Pan(sound_obj * SEMANTIC_MUL * MASTER_MUL, pan=random.uniform(-0.7, 0.7)).out()
-                        
-                        last_ollama_response = f"✨ Created custom sound: {sound_desc[:40]}... (CodeLlama design)"
-                        log(f"[CodeLlama] ✨ Custom sound playing!")
-                        
-                    else:
-                        log(f"[CodeLlama] ✗ Function not found in generated code")
-                        last_ollama_response = "⚠️ Sound generation failed - function not found"
-                        
-                except Exception as e:
-                    log(f"[CodeLlama] ✗ Error: {e}")
-                    last_ollama_response = f"⚠️ Sound design error: {str(e)[:50]}"
+                last_ollama_response = f"🎨 Designing custom sound with {llm_backend.pick_model('code')}..."
+                ok, msg = design_and_play_sound(design_prompt, dur=3.0, freq_range=(200, 600), fallback_desc=sound_desc)
+                last_ollama_response = (f"✨ Created custom sound: {sound_desc[:40]}... ({msg})" if ok
+                                        else f"⚠️ Sound design failed: {msg[:60]}")
                 
             else:
                 # STAGE 1: Fast response with tinyllama
-                log(f"[tinyllama] Stage 1 - Generating response: '{text[:50]}...'")
+                log(f"[LLM] Stage 1 - {LLM_TALK_MODEL} responding to: '{text[:50]}...'")
                 
                 # Give Ollama a thoughtful, conversational system prompt
                 system_prompt = """You are a friendly, curious AI companion exploring sounds together.
@@ -1064,31 +1229,41 @@ Keep responses SHORT (under 50 words). Be conversational and engaging."""
                     {"role": "user", "content": text}
                 ]
                 
-                # Request SHORT conversational response
-                resp = ollama.chat(
-                    model="tinyllama:latest", 
-                    messages=messages,
-                    options={
-                        "num_predict": 80,  # Maximum 80 tokens - keep conversation brief
-                        "temperature": 0.85,
-                        "top_p": 0.9
-                    }
-                )
-                content = ""
-                if hasattr(resp, "message") and hasattr(resp.message, "content"):
-                    content = resp.message.content
-                else:
-                    content = str(resp)
-                
-                # Hard limit: Truncate to 120 characters max to prevent buffer overruns
-                if len(content) > 120:
-                    content = content[:117] + "..."
-                    log(f"[tinyllama] Response truncated to 120 chars to prevent audio underrun")
-                
-                log(f"[tinyllama] ✓ Stage 1 complete ({len(content)} chars): {content[:100]}...")
-                
+                # Request SHORT conversational response. While the model works,
+                # the drone rises (latency is audible); it settles when the reply arrives.
+                last_ollama_response = f"… {LLM_TALK_MODEL} is thinking …"
+                with _WaitingTension():
+                    r = llm_backend.chat("talk", messages, max_tokens=80, temperature=0.85)
+                if not r.ok:
+                    last_ollama_response = f"⚠️ no reply from {r.model or 'the model'} ({r.seconds:.0f}s)"
+                    log(f"✗ [LLM] Stage 1 got no answer after {r.seconds:.1f}s")
+                    return
+                content = r.text
+
+                # Length limit (protects the audio from very long replies).
+                # Cut at a sentence or word boundary, not mid-word.
+                max_chars = int(os.environ.get("DADA_MAX_REPLY", "240"))
+                if len(content) > max_chars:
+                    cut = content[:max_chars]
+                    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+                    content = cut[:end + 1] if end > max_chars // 3 else cut.rsplit(" ", 1)[0] + " …"
+                    log(f"[LLM] Response shortened to {len(content)} chars")
+
+                log(f"[LLM] ✓ Stage 1 complete: {r.model}, {r.seconds:.1f}s, {len(content)} chars, "
+                    f"{len(r.thinking)} chars of reasoning: {content[:100]}...")
+
                 # Store for display in UI
                 last_ollama_response = content
+                last_model_info = f"{r.model} · {r.seconds:.1f}s" + (" · thought aloud" if r.thinking else "")
+
+                # The model's words steer the scene too (warm/cold, sea/forest, fast/slow ...)
+                reply_info = keywords_from_model_text({}, content)
+                if reply_info.get("scene"):
+                    morph_to_scene(reply_info["scene"], strength=0.9, time_sec=3.0)
+
+                # A thinking model's reasoning murmurs underneath while it speaks
+                if r.thinking:
+                    threading.Thread(target=sonify_thinking, args=(r.thinking,), daemon=True).start()
                 
                 # Parse and execute SOUND: commands FIRST (trumpet, rain, etc.)
                 execute_sound_commands(content)
@@ -1133,48 +1308,12 @@ def generate_sound(freq=220, dur=2.5, mul=0.12):
 
 Generate ONLY the Python function code for the requested instrument/sound."""
 
-                        # Run CodeLlama in a separate worker process with lowered niceness
-                        # to reduce CPU impact on the main audio thread.
-                        with tempfile.NamedTemporaryFile(mode='w', delete=False, encoding='utf-8') as pf:
-                            pf.write(analysis_prompt)
-                            pf_path = pf.name
-                        try:
-                            worker = os.path.join(os.path.dirname(__file__), "tools", "codellama_worker.py")
-                            cmd = ["nice", "-n", "10", sys.executable, worker, "--prompt-file", pf_path]
-                            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-                            code = proc.stdout.strip() if proc.stdout else proc.stderr.strip()
-                            log(f"[CodeLlama] ✓ Stage 2 complete ({len(code)} chars) (via worker)")
-                        finally:
-                            try:
-                                os.remove(pf_path)
-                            except Exception:
-                                pass
-                        
-                        # Clean and execute the code
-                        if "```python" in code:
-                            code = code.split("```python")[1].split("```")[0]
-                        elif "```" in code:
-                            code = code.split("```")[1].split("```")[0]
-                        code = code.strip()
-                        
-                        # Execute generated code
-                        exec_globals = {"pyo": sys.modules[__name__], "Sine": Sine, "Blit": Blit, "FM": FM, 
-                                       "SuperSaw": SuperSaw, "Noise": Noise, "Biquad": Biquad, "Fader": Fader,
-                                       "Freeverb": Freeverb, "Delay": Delay, "Pan": Pan, "LFO": LFO, "random": random}
-                        exec(code, exec_globals)
-                        
-                        if "generate_sound" in exec_globals:
-                            generate_func = exec_globals["generate_sound"]
-                            log(f"[CodeLlama] ✓ Generating contextual sound...")
-                            
-                            # Generate sound with contextual parameters through SEMANTIC layer
-                            freq = random.uniform(150, 400)
-                            sound_obj = generate_func(freq=freq, dur=5.0, mul=0.15)  # Longer duration, slightly louder
-                            Pan(sound_obj * SEMANTIC_MUL * MASTER_MUL, pan=random.uniform(-0.5, 0.5)).out()
-                            log(f"[CodeLlama] ✨ Contextual sound playing (5.0s)!")
-                        else:
-                            log(f"[CodeLlama] ✗ Function not found")
-                            
+                        # The HTTP call runs in this background thread; the model itself
+                        # runs in LM Studio/Ollama's own process, so audio is not blocked.
+                        ok, msg = design_and_play_sound(analysis_prompt, dur=5.0, freq_range=(150, 400),
+                                                        layer=PROCESS_MUL, fallback_desc=text)
+                        log(f"[SoundDesign] Stage 2 {'complete' if ok else 'failed'}: {msg}")
+
                     except Exception as e:
                         log(f"[CodeLlama] Stage 2 failed (continuing anyway): {e}")
                 else:
@@ -1201,12 +1340,15 @@ Generate ONLY the Python function code for the requested instrument/sound."""
 # -------------------------
 # Pygame UI: BIGGER window + ball + MIXER SLIDERS + text input box
 # -------------------------
-pygame.init()
+# Only display + fonts: pygame's audio mixer is not needed (pyo does the sound)
+pygame.display.init()
+pygame.font.init()
 WIDTH, HEIGHT = 1400, 900  # BIGGER: was 1000x800, now 1400x900
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Semantic Dada Sonifier — v21 with Mixer")
-font = pygame.font.SysFont("DejaVuSans", 24)  # Larger for readability
-small = pygame.font.SysFont("DejaVuSans", 16)  # Also increased
+UI_FONTS = "dejavusans,helveticaneue,arialunicodems,arial"  # Linux / macOS
+font = pygame.font.SysFont(UI_FONTS, 24)  # Larger for readability
+small = pygame.font.SysFont(UI_FONTS, 16)  # Also increased
 
 # MIXER SLIDER LAYOUT - adjusted for bigger window (1400x900)
 SL_W = 800; SL_H = 25; MARGIN = 50  # Wider sliders
@@ -1229,6 +1371,7 @@ voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
 chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
 # Ollama response display
 last_ollama_response = ""
+last_model_info = ""  # e.g. "qwen/qwen3.5-4b · 4.2s"
 # Recording state
 is_recording = False  # Start stopped, user clicks REC to begin
 
@@ -1350,7 +1493,7 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*sem_val), S2_Y + SL_H//2), KNOB_R)
 
     # MIXER: PROCESS slider (LLM response words) - BRIGHT CYAN
-    screen.blit(font.render("LLM RESPONSE (Ollama words)", True, (0,255,200)), (MARGIN, S3_Y - 28))
+    screen.blit(font.render("LLM RESPONSE (model words + designed sounds)", True, (0,255,200)), (MARGIN, S3_Y - 28))
     pygame.draw.rect(screen, (45,45,55), (MARGIN, S3_Y, SL_W, SL_H))
     pygame.draw.rect(screen, (0,255,200), (MARGIN, S3_Y, int(SL_W*proc_val), SL_H))
     pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*proc_val), S3_Y + SL_H//2), KNOB_R)
@@ -1364,7 +1507,8 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     # Ollama response display (MORE SPACE for longer responses)
     if last_ollama_response:
         response_y = 380
-        screen.blit(font.render("Ollama Response:", True, (180,180,255)), (MARGIN, response_y))
+        title = f"Model response  ({last_model_info})" if last_model_info else "Model response:"
+        screen.blit(font.render(title, True, (180,180,255)), (MARGIN, response_y))
         # Word wrap the response - WIDER for bigger window
         words = last_ollama_response.split()
         lines = []
@@ -1404,8 +1548,9 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         status += "  [AUDIO OFFLINE]"
     screen.blit(small.render(status, True, (200,200,200)), (MARGIN, 20))
     # Show audio backend in top-right
-    backend_info = f"Audio: {AUDIO_BACKEND}"
-    screen.blit(small.render(backend_info, True, (160,160,180)), (WIDTH - 200, 20))
+    backend_info = f"Audio: {AUDIO_BACKEND}   Model: {LLM_TALK_MODEL or 'none (heuristics)'}"
+    info_surf = small.render(backend_info, True, (160,160,180))
+    screen.blit(info_surf, (WIDTH - info_surf.get_width() - 20, 20))
 
     pygame.display.flip()
 
@@ -1425,8 +1570,21 @@ ball_color = (80,160,220)
 ball_radius_base = 60  # base radius; we'll allow up to ~10x visually as requested
 ball_radius = ball_radius_base
 
+# Self-test hooks: DADA_DEMO_TEXT="warm ocean sunset" sends one phrase 3 s after start,
+# DADA_QUIT_AFTER=60 closes the app after 60 s (used by test_mac.sh)
+_demo_text = os.environ.get("DADA_DEMO_TEXT", "").strip()
+_quit_after = float(os.environ.get("DADA_QUIT_AFTER", "0") or 0)
+_t_start = time.time()
+
 # Variables modified in event handlers: ENABLE_RESPONSE_CHORDS, tts_current_voice
 while running:
+    if _demo_text and time.time() - _t_start > 3.0:
+        log(f"[DEMO] sending: {_demo_text}")
+        threading.Thread(target=semantic_sonify, args=(_demo_text,), daemon=True).start()
+        _demo_text = ""
+    if _quit_after and time.time() - _t_start > _quit_after:
+        log("[DEMO] time is up, quitting")
+        running = False
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT:
             running = False
@@ -1617,13 +1775,24 @@ while running:
 
 # Clean shutdown
 log("Shutting down ...")
+# Each step separately: if one fails, the audio server must still be stopped.
+# (A running pyo audio thread during Python's exit crashes the process on macOS.)
+if is_recording:
+    try:
+        s.recstop()
+        log(f"✓ Recording saved: {recording_file}")
+    except Exception as e:
+        log(f"Recording stop err: {e}")
 try:
-    log("Stopping recording...")
-    s.recstop()
-    log(f"✓ Recording saved: {recording_file}")
-    s.stop(); s.shutdown()
+    s.stop()
+    time.sleep(0.3)          # let the audio callback finish its last buffer
+    s.shutdown()
+    log("✓ Audio server stopped")
 except Exception as e:
     log(f"Server shutdown err: {e}")
 pygame.quit()
-log("Exited v20. Bye.")
+log("Exited. Bye.")
+# Skip Python's slow object cleanup: pyo objects must not be finalized after the server is gone
+sys.stdout.flush()
+os._exit(0)
 

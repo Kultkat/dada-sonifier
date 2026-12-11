@@ -1,0 +1,7 @@
+# macOS (Apple Silicon) requirements - installed by ./setup_mac.sh
+# Speech uses the built-in macOS `say` command; the language model runs in
+# LM Studio or Ollama (no Python package needed for it).
+pyo>=1.0.5        # audio engine (ready-made arm64 wheels for Python 3.9-3.13)
+pygame>=2.6       # window, sliders, ball (no wheel for Python 3.14 yet)
+psutil            # CPU meter
+numpy             # used by the data-sonification tools in src/
