@@ -47,7 +47,8 @@ def _local_ip():
 
 class DadaNet:
     def __init__(self, on_turn, name=None, model="", log=print):
-        """on_turn(text, sender_name, sender_model, hop) is called when it is our turn."""
+        """on_turn(text, sender_name, sender_model, hop, direct) is called when it is our turn.
+        direct=True: someone pinged us with a typed phrase (not a reply in the ring)."""
         self.on_turn = on_turn
         self.log = log
         self.id = uuid.uuid4().hex[:12]
@@ -101,6 +102,25 @@ class DadaNet:
             return {pid: p for pid, p in self.peers.items()
                     if p["on"] and now - p["seen"] < PEER_TIMEOUT}
 
+    def all_peers(self):
+        """Every computer heard from recently (network on or off), sorted by name."""
+        now = time.time()
+        with self._lock:
+            items = [(pid, dict(p)) for pid, p in self.peers.items() if now - p["seen"] < PEER_TIMEOUT]
+        return sorted(items, key=lambda kv: kv[1]["name"].lower())
+
+    def send_to(self, peer_id, text):
+        """Send a phrase directly to one computer (a 'ping'). It answers and, if its
+        network is on, passes its reply on around the ring."""
+        if not text.strip():
+            return None
+        self._send({"type": "turn", "id": self.id, "name": self.name, "model": self.model,
+                    "to": peer_id, "text": text[:600], "hop": 0, "direct": True,
+                    "msg": uuid.uuid4().hex[:12]})
+        name = self.peers.get(peer_id, {}).get("name", "?")
+        self.log(f"[NET] ping -> {name}: {text[:60]}")
+        return name
+
     def next_peer(self):
         """The next computer after us in the ring (sorted by name, then id)."""
         peers = self.active_peers()
@@ -150,9 +170,12 @@ class DadaNet:
             if not self.enabled:
                 continue
             self.last_from = msg.get("name", "?")
-            self.log(f"[NET] <- {self.last_from} (turn {msg.get('hop')}): {msg.get('text', '')[:60]}")
+            direct = bool(msg.get("direct"))
+            self.log(f"[NET] <- {self.last_from} ({'ping' if direct else 'turn ' + str(msg.get('hop'))}): "
+                     f"{msg.get('text', '')[:60]}")
             try:
-                self.on_turn(msg.get("text", ""), self.last_from, msg.get("model", ""), int(msg.get("hop", 1)))
+                self.on_turn(msg.get("text", ""), self.last_from, msg.get("model", ""),
+                             int(msg.get("hop", 1)), direct)
             except Exception as e:
                 self.log(f"[NET] turn handler failed: {e}")
 

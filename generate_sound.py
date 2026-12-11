@@ -34,7 +34,7 @@ try:
     import io
     with contextlib.redirect_stdout(io.StringIO()):   # hide pyo's "no WxPython/Tkinter" notice
         import pyo as _pyo_quiet_import
-    from pyo import Server, pa_list_devices, pa_get_default_output, SigTo, Sine, Biquad, Noise, Mix, SfPlayer, Pan, Delay, Freeverb, Fader, FM, SuperSaw, Blit, sndinfo, Harmonizer, Disto, LFO
+    from pyo import Sig, Server, pa_list_devices, pa_get_default_output, SigTo, Sine, Biquad, Noise, Mix, SfPlayer, Pan, Delay, Freeverb, Fader, FM, SuperSaw, Blit, sndinfo, Harmonizer, Disto, LFO
 except Exception as e:
     # Provide actionable instructions instead of a raw traceback
     print("pyo import failed:", e)
@@ -103,6 +103,8 @@ log(f"CodeLlama Stage 2: {'ENABLED (slow but intelligent)' if CODELLAMA_ENABLED 
 ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may have minor audio artifacts)
 # SPEAK INPUT: say what the user typed, right away, in its own voice (button "Speak input")
 SPEAK_INPUT = os.environ.get("DADA_SPEAK_INPUT", "1") != "0"
+# Voice effect amount: 0 = dry, 1 = default (clear), 2 = wild
+VOICE_FX = float(os.environ.get("DADA_VOICE_FX", "1"))
 tts_lock = threading.Lock()   # one speech rendering at a time (user voice + model voice)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
@@ -539,6 +541,28 @@ def morph_to_scene(target, strength=0.9, time_sec=2.0):
 # -------------------------
 # Helper functions: pruning, midi->freq
 # -------------------------
+# Shared echo/reverb bus. It used to be extended with every chord
+# (input = input + out) and never shrank: after a few hundred chords the
+# audio engine could not keep up and crackled. Now it only carries chords
+# that are still sounding.
+_fx_sends = []                  # [(pyo out object, end_time)]
+_fx_lock = threading.Lock()
+_fx_bus = [None]                # keeps the current Mix alive
+
+def _update_fx_bus(force=False):
+    if SHARED_DELAY is None or SHARED_REVERB is None:
+        return
+    with _fx_lock:
+        now = time.time()
+        alive = [(o, t) for o, t in _fx_sends if t > now]
+        if not force and len(alive) == len(_fx_sends):
+            return                              # nothing changed
+        _fx_sends[:] = alive
+        src = Mix([o for o, _ in alive], voices=2) if alive else Sig(0)
+        SHARED_DELAY.setInput(src, fadetime=0.05)
+        SHARED_REVERB.setInput(src, fadetime=0.05)
+        _fx_bus[0] = src
+
 def prune_active():
     now = time.time()
     keep = []
@@ -552,6 +576,7 @@ def prune_active():
             except Exception:
                 pass
     _active[:] = keep
+    _update_fx_bus()
 
 def ensure_capacity():
     if len(_active) > MAX_ACTIVE_GROUPS:
@@ -657,12 +682,12 @@ def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, temp
             src = SuperSaw(freq=sig, detune=random.uniform(0.15,0.45), bal=0.5, mul=0.035) * env * SEMANTIC_MUL * MASTER_MUL
         panpos = random.random()
         out = Pan(src, pan=panpos).out()
-        # Route through SHARED effects instead of creating individual ones - reduces objects dramatically!
-        SHARED_DELAY.setInput(SHARED_DELAY.input + out)
-        SHARED_REVERB.setInput(SHARED_REVERB.input + out)
+        # Send to the SHARED echo/reverb (only while the chord sounds, see _update_fx_bus)
+        _fx_sends.append((out, time.time() + dur + 1.0))
         voices.append({"src": src, "out": out})
     
     _active.append({"voices": voices, "env": env, "end_time": time.time()+dur+1.0})
+    _update_fx_bus(force=True)
     log(f"PLAY word='{word}' dur={dur:.2f} root={root_midi} micro={micro} (full polyphonic)")
     # NO SLEEP - allow polyphonic layering!
 
@@ -888,26 +913,31 @@ def play_tts_wav_via_pyo(filepath, route_through_fx=True, text_effects=None):
         log(f"[TTS] WAV file duration: {dur:.2f}s")
         
         fx = text_effects or {}
+        amt = VOICE_FX            # 0 = dry, 1 = default (clear), 2 = wild  (DADA_VOICE_FX)
         # A -> vibrato: gently wobble the playback speed
-        speed = Sine(freq=5.5, mul=0.012, add=1.0) if fx.get('vibrato') else 1.0
+        speed = Sine(freq=5.5, mul=0.01 * amt, add=1.0) if fx.get('vibrato') and amt > 0 else 1.0
         # Create SfPlayer with proper volume
         sf = SfPlayer(filepath, speed=speed, loop=False, mul=0.7)
 
         # Route through the VOICE slider (was PROCESS by mistake, so VOICE did nothing)
         sf_mixed = sf * VOICE_MUL * MASTER_MUL
-        # I -> pitch shift: add a ghost voice a fifth below
-        if fx.get('pitch_shift'):
-            sf_mixed = sf_mixed + Harmonizer(sf_mixed, transpo=-7, feedback=0.1, mul=0.35)
+        # I -> pitch shift: add a quiet ghost voice a fifth below
+        if fx.get('pitch_shift') and amt > 0:
+            sf_mixed = sf_mixed + Harmonizer(sf_mixed, transpo=-7, feedback=0.0, mul=min(0.5, 0.2 * amt))
 
-        # Add beautiful effects - keep it simple and stable
-        if route_through_fx:
-            # E -> echo: longer, more repeating delay
-            fb, dmul = (0.45, 0.3) if fx.get('echo') else (0.2, 0.15)
-            dly = Delay(sf_mixed, delay=[0.25, 0.35], feedback=fb, maxdelay=1, mul=dmul)
+        # Effects: clear speech by default; the vowels add character
+        if route_through_fx and amt > 0:
+            # E -> echo: a short slap with ~2 repeats (no echo at all otherwise)
+            if fx.get('echo'):
+                dly = Delay(sf_mixed, delay=[0.18, 0.23], feedback=0.25, maxdelay=1,
+                            mul=min(0.6, 0.2 * amt))
+                voice = sf_mixed + dly
+            else:
+                voice = sf_mixed
 
-            # O -> reverb: bigger, wetter room
-            size, bal = (0.95, 0.55) if fx.get('reverb') else (0.85, 0.35)
-            rev = Freeverb(sf_mixed + dly, size=size, damp=0.6, bal=bal)
+            # O -> a bigger room; otherwise a small room, mostly dry
+            size, bal = (0.8, 0.32) if fx.get('reverb') else (0.55, 0.18)
+            rev = Freeverb(voice, size=size, damp=0.6, bal=min(0.8, bal * amt))
 
             # Output ONLY the reverb (contains dry+wet mix via bal parameter).
             # TTS files are mono: mix(2) sends them to both speakers, not only the left.
@@ -1281,7 +1311,7 @@ Keep responses SHORT (under 50 words). Be conversational and engaging."""
                     log(f"✗ [LLM] Stage 1 got no answer after {r.seconds:.1f}s")
                     net_pass_on(text, hop)      # keep a network conversation alive
                     return
-                content = r.text
+                content = re.sub(r"[*_#`]+", "", r.text).strip()   # no markdown in speech
 
                 # Length limit (protects the audio from very long replies).
                 # Cut at a sentence or word boundary, not mid-word.
@@ -1389,11 +1419,14 @@ Generate ONLY the Python function code for the requested instrument/sound."""
 NET_GAP = float(os.environ.get("DADA_NET_GAP", "3"))   # pause before passing the turn on
 _net_turn_lock = threading.Lock()                       # handle incoming turns one at a time
 
-def _on_net_turn(text, sender, sender_model, hop):
-    """Another computer passed us its reply: it becomes our input."""
+def _on_net_turn(text, sender, sender_model, hop, direct=False):
+    """Another computer passed us its reply (or pinged us with a typed phrase):
+    it becomes our input. A ping was typed, not spoken yet, so we speak it here."""
+    global last_net_event
+    last_net_event = f"◀ {'ping' if direct else 'turn'} from {sender}"
     def work():
         with _net_turn_lock:
-            semantic_sonify(text, hop=hop, from_peer=sender)
+            semantic_sonify(text, hop=hop, from_peer=None if direct else sender)
     threading.Thread(target=work, daemon=True).start()
 
 def net_pass_on(text, hop):
@@ -1435,20 +1468,28 @@ KNOB_R = 12  # Bigger knobs
 input_rect = pygame.Rect(50, 550, 1100, 50)
 active_input = False
 input_text = ""
-# Buttons - MOVED TO LOWER RIGHT CORNER (below sliders)
-BTN_X = WIDTH - 180  # 180px from right edge
-audio_test_btn = pygame.Rect(BTN_X, 700, 160, 35)
-record_btn = pygame.Rect(BTN_X, 745, 160, 35)
-stop_record_btn = pygame.Rect(BTN_X, 790, 160, 35)
-# Voice selector buttons (for TTS)
-voice_prev_btn = pygame.Rect(BTN_X, 835, 75, 30)
-voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
-# Chord toggle button (NEW - prevents underruns)
-chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
-# Speak-input toggle: say what the user typed (left of the button column)
-speak_input_btn = pygame.Rect(BTN_X - 180, 700, 160, 35)
-# Network toggle: talk with the other sonifiers in the room
-net_btn = pygame.Rect(BTN_X - 180, 745, 160, 35)
+# Buttons: a 2 x 4 grid, every row level with one slider (centred on it).
+#   VOICE row:        ◄ Voice ►      | Audio Test
+#   DRONE row:        Speak input    | Record
+#   SEMANTIC row:     Network        | Stop Rec
+#   LLM RESPONSE row:                | ♪ Chords
+BTN_X = WIDTH - 180                  # right column
+BTN_X2 = BTN_X - 180                 # left column
+BTN_H = 35
+def _row(slider_y):
+    return slider_y + SL_H // 2 - BTN_H // 2      # button centred on the slider
+audio_test_btn = pygame.Rect(BTN_X, _row(S4_Y), 160, BTN_H)
+record_btn = pygame.Rect(BTN_X, _row(S1_Y), 160, BTN_H)
+stop_record_btn = pygame.Rect(BTN_X, _row(S2_Y), 160, BTN_H)
+chord_toggle_btn = pygame.Rect(BTN_X, _row(S3_Y), 160, BTN_H)
+voice_prev_btn = pygame.Rect(BTN_X2, _row(S4_Y), 75, BTN_H)
+voice_next_btn = pygame.Rect(BTN_X2 + 85, _row(S4_Y), 75, BTN_H)
+speak_input_btn = pygame.Rect(BTN_X2, _row(S1_Y), 160, BTN_H)
+net_btn = pygame.Rect(BTN_X2, _row(S2_Y), 160, BTN_H)
+# Computers on the network (top right): type a phrase, click a computer to send it
+PEER_LIST_X, PEER_LIST_Y, PEER_ROW_H = WIDTH - 320, 70, 30
+peer_rows = []          # [(rect, peer_id, name, on)] - rebuilt every frame by draw_ui
+last_net_event = ""     # e.g. "◀ ping from m4-1" 
 # Ollama response display
 last_ollama_response = ""
 last_model_info = ""  # e.g. "qwen/qwen3.5-4b · 4.2s"
@@ -1543,7 +1584,7 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         # Show current voice info
         voice_info = f"Voice {tts_current_voice+1}/{len(tts_voices)}"
         voice_info_txt = small.render(voice_info, True, (180,180,200))
-        screen.blit(voice_info_txt, (BTN_X + 15, 868))
+        screen.blit(voice_info_txt, (BTN_X2, S4_Y - 24))
     
     # Chord toggle button (prevents underrun ticking/beat)
     chord_btn_color = (50,120,50) if ENABLE_RESPONSE_CHORDS else (120,50,50)
@@ -1570,6 +1611,25 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         screen.blit(nt, (net_btn.centerx - nt.get_width() // 2, net_btn.y + 10))
         st = small.render(NET.status(), True, (150,190,230) if net_on else (150,150,160))
         screen.blit(st, (WIDTH - st.get_width() - 20, 44))
+
+        # Computers in the room: click one to send it the phrase in the text box
+        peer_rows.clear()
+        peers = NET.all_peers()
+        if peers:
+            hint = "click a computer to send it your phrase:" if input_text.strip() else "computers on the network:"
+            screen.blit(small.render(hint, True, (150,170,200)), (PEER_LIST_X, PEER_LIST_Y))
+        for i, (pid, p) in enumerate(peers[:8]):
+            r = pygame.Rect(PEER_LIST_X, PEER_LIST_Y + 24 + i * PEER_ROW_H, 300, PEER_ROW_H - 4)
+            on = p.get("on")
+            pygame.draw.rect(screen, (35,60,90) if on else (45,45,52), r, border_radius=4)
+            pygame.draw.rect(screen, (90,140,200) if on else (80,80,90), r, width=1, border_radius=4)
+            model = (p.get("model") or "no model").split("/")[-1][:22]
+            label = f"{p['name']}  ·  {model}" + ("" if on else "  (off)")
+            screen.blit(small.render(label, True, (225,235,250) if on else (130,130,140)), (r.x + 8, r.y + 4))
+            peer_rows.append((r, pid, p["name"], on))
+        if last_net_event:
+            ev = small.render(last_net_event, True, (170,200,240))
+            screen.blit(ev, (PEER_LIST_X, PEER_LIST_Y + 28 + max(1, len(peer_rows)) * PEER_ROW_H))
 
     # draw sliders
     # Voice slider
@@ -1757,6 +1817,20 @@ while running:
                     log(f"[TTS] Voice changed to #{tts_current_voice}: {voice_name}")
                     continue
             # Chord toggle button click
+            clicked_peer = next(((pid, name, on) for r, pid, name, on in peer_rows
+                                 if r.collidepoint(mx, my)), None)
+            if clicked_peer:
+                pid, name, on = clicked_peer
+                phrase = input_text.strip()
+                if not phrase:
+                    last_net_event = "type a phrase first, then click a computer"
+                elif not on:
+                    last_net_event = f"{name} has its network switched off"
+                else:
+                    NET.send_to(pid, phrase)
+                    last_net_event = f"▶ sent to {name}: {phrase[:30]}"
+                    input_text = ""
+                continue
             if NET is not None and net_btn.collidepoint(mx,my):
                 NET.set_enabled(not NET.enabled)
                 continue

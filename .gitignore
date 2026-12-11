@@ -63,3 +63,6 @@ generate_sound_2*.py
 generate_sound_backup*.py
 generate_sound_v2*.py
 src/generate_sound.py.bak.*
+
+# Per-machine settings (name on the network)
+dada.local.env

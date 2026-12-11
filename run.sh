@@ -7,6 +7,10 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 mkdir -p logs
+# Per-machine settings (e.g. DADA_NAME), written by tools/install_desktop_app.sh
+[ -f dada.local.env ] && . ./dada.local.env
+# Started from the Desktop app: make sure Homebrew tools are found
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 candidates=()
 [ -x ".venv/bin/python" ] && candidates+=(".venv/bin/python")
