@@ -105,6 +105,7 @@ ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may hav
 SPEAK_INPUT = os.environ.get("DADA_SPEAK_INPUT", "1") != "0"
 # Voice effect amount: 0 = dry, 1 = default (clear), 2 = wild
 VOICE_FX = float(os.environ.get("DADA_VOICE_FX", "1"))   # FX slider: 0 dry .. 2 wild
+VOICES_SPEAKING = [0]   # how many spoken voices play right now (for the blue ring)
 LAST_FX = [[]]   # effects the last spoken phrase switched on (shown next to the FX slider)
 tts_lock = threading.Lock()   # one speech rendering at a time (user voice + model voice)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
@@ -612,7 +613,7 @@ def play_percussive_hit(kind="kick", pan=None, loud=0.12):
         src = FM(carrier=random.uniform(120,520), ratio=random.uniform(1.5,3.0), index=random.uniform(2,6), mul=loud) * env * SEMANTIC_MUL * MASTER_MUL
     if pan is None: pan = random.random()
     Pan(src, pan=pan).out()
-    _active.append({"voices":[src], "env": env, "end_time": time.time()+1.0})
+    _active.append({"voices":[src], "env": env, "end_time": time.time()+1.0, "layer": "sem"})
 
 def percussive_sequence(word):
     reps = max(2, min(6, int(len(word)/2)))
@@ -689,7 +690,8 @@ def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, temp
         _fx_sends.append((out, time.time() + dur + 1.0))
         voices.append({"src": src, "out": out})
     
-    _active.append({"voices": voices, "env": env, "end_time": time.time()+dur+1.0})
+    _active.append({"voices": voices, "env": env, "end_time": time.time()+dur+1.0,
+                    "layer": "proc" if layer is PROCESS_MUL else "sem"})
     _update_fx_bus(force=True)
     log(f"PLAY word='{word}' dur={dur:.2f} root={root_midi} micro={micro} (full polyphonic)")
     # NO SLEEP - allow polyphonic layering!
@@ -767,7 +769,8 @@ def execute_sound_commands(text):
         pan = Pan(mixed, pan=random.uniform(0.3, 0.7))
         pan.out()
         
-        _active.append({"voices": [src, dly, rev, pan], "env": env, "end_time": time.time()+dur+1.5})
+        _active.append({"voices": [src, dly, rev, pan], "env": env, "end_time": time.time()+dur+1.5,
+                        "layer": "proc"})
         
         time.sleep(0.25)  # Moderate pause between sounds
     
@@ -957,7 +960,11 @@ def play_tts_wav_via_pyo(filepath, route_through_fx=True, text_effects=None):
             log(f"[TTS] Started playback (dry), waiting {dur:.2f}s...")
         
         # Wait for playback to finish naturally
-        time.sleep(dur + 0.5)  # Duration + buffer
+        VOICES_SPEAKING[0] += 1
+        try:
+            time.sleep(dur + 0.5)  # Duration + buffer
+        finally:
+            VOICES_SPEAKING[0] -= 1
         sf.stop()
         log(f"[TTS] Playback finished ({dur:.2f}s)")
     except Exception as e:
@@ -1113,7 +1120,8 @@ def _run_generated(code, dur, freq_range, layer):
         raise ValueError("generate_sound() must RETURN a pyo object")
     out = Pan(sound_obj * layer * MASTER_MUL, pan=random.uniform(0.15, 0.85)).out()
     # keep references alive for the sound's duration (pyo stops collected objects)
-    _active.append({"voices": [sound_obj, out], "env": None, "end_time": time.time() + dur + 2.0})
+    _active.append({"voices": [sound_obj, out], "env": None, "end_time": time.time() + dur + 2.0,
+                    "layer": "proc" if layer is PROCESS_MUL else "sem"})
 
 def design_and_play_sound(prompt, dur=3.0, freq_range=(200, 600), layer=None, fallback_desc=""):
     """Ask the code model for a pyo generate_sound() function, run it, play it.
@@ -1233,7 +1241,7 @@ def semantic_sonify(text, hop=0, from_peer=None):
             for i in range(min(4, max(1, int(len(tok)/2)))):
                 blip = FM(carrier=random.uniform(180,900), ratio=random.uniform(1.5,3.5), index=random.uniform(3,9), mul=0.02) * p_env
                 blip_out = Pan(blip * SEMANTIC_MUL * MASTER_MUL, pan=random.random()).out()
-                _active.append({"voices":[blip, blip_out], "env": p_env, "end_time": time.time() + 0.8})
+                _active.append({"voices":[blip, blip_out], "env": p_env, "end_time": time.time() + 0.8, "layer": "sem"})
                 time.sleep(0.03)
         build_and_play_chord(tok, color=info.get("color","neutral"), octave_hint=(1 if info.get("octave")=="high" else (-1 if info.get("octave")=="low" else 0)), micro=micro, tempo_scale=tempo_scale)
         time.sleep(0.12)
@@ -1523,44 +1531,62 @@ voice_muted = False
 dragging = None
 running = True
 
+# Ring colours = slider colours
+RING_COLORS = {"drone": (255,180,0), "sem": (255,80,140), "proc": (0,255,200), "voice": (140,200,240)}
+
+def layer_counts():
+    """How many sounds each layer plays right now."""
+    now = time.time()
+    n = {"sem": 0, "proc": 0}
+    for g in _active:
+        if g.get("end_time", 0) > now and g.get("layer") in n:
+            n[g["layer"]] += 1
+    return n
+
+def ring_sizes():
+    """(layer, radius in pixels, colour) - the formulas the legend explains."""
+    n = layer_counts()
+    sem, proc = float(SEMANTIC_MUL.value), float(PROCESS_MUL.value)
+    return [
+        ("drone", 30 + 90 * float(DRONE_MUL.value), RING_COLORS["drone"]),
+        ("sem",   min(230, 22 * n["sem"] * sem), RING_COLORS["sem"]),
+        ("proc",  min(230, 22 * n["proc"] * proc), RING_COLORS["proc"]),
+        ("voice", min(230, 70 * VOICES_SPEAKING[0] * float(VOICE_MUL.value)), RING_COLORS["voice"]),
+    ]
+
+def draw_legend(x, y, cpu_pct):
+    """Colour legend with live numbers, under the CPU line."""
+    n = layer_counts()
+    rows = [
+        ("drone", f"DRONE        level {float(DRONE_MUL.value):.2f}  (slider, scenes, rises while the model thinks)"),
+        ("sem",   f"YOUR WORDS   {n['sem']} sounds playing  x slider {float(SEMANTIC_MUL.value):.2f}"),
+        ("proc",  f"MODEL        {n['proc']} sounds playing  x slider {float(PROCESS_MUL.value):.2f}"),
+        ("voice", f"VOICE        {VOICES_SPEAKING[0]} speaking  x slider {float(VOICE_MUL.value):.2f}"),
+        (None,    f"grey line    CPU {cpu_pct:.0f}%"),
+    ]
+    for i, (layer, text) in enumerate(rows):
+        yy = y + i * 18
+        if layer:
+            pygame.draw.circle(screen, RING_COLORS[layer], (x + 6, yy + 8), 6)
+        else:
+            pygame.draw.circle(screen, (150,150,160), (x + 6, yy + 8), 6, width=1)
+        screen.blit(small.render(text, True, (200,200,200)), (x + 18, yy))
+
 def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     global ENABLE_RESPONSE_CHORDS  # Need to read the global toggle state
     screen.fill((12,12,16))
     
-    # MULTI-LAYER BALLS: Draw separate semi-transparent circles for each mixer channel
+    # THE RINGS: one translucent circle per sound layer. Its size shows how much
+    # that layer is doing RIGHT NOW (number of sounds x its slider); the grey
+    # outline shows the CPU load. The legend under the CPU line gives the numbers.
     center = (WIDTH//2, HEIGHT//3)
-    
-    # Get activity levels
-    drone_activity = float(DRONE_MUL.value) / SLIDER_MAX
-    sem_activity = float(SEMANTIC_MUL.value) / SLIDER_MAX
-    proc_activity = float(PROCESS_MUL.value) / SLIDER_MAX
-    
-    # Create semi-transparent surface for each layer - FIXED 30% OPACITY
-    # Each layer at constant 30% opacity so they blend visibly
-    if drone_activity > 0.01:
-        # Orange/Yellow layer (drone) - largest
-        drone_surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        drone_radius = int(ball_radius * (1.0 + drone_activity * 0.1))
-        drone_color = (255, 180, 0, 76)  # 30% opacity (76/255)
-        pygame.draw.circle(drone_surf, drone_color, center, drone_radius)
-        screen.blit(drone_surf, (0, 0))
-    
-    if sem_activity > 0.01:
-        # Hot Pink layer (user chords) - medium
-        sem_surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        sem_radius = int(ball_radius * (0.9 + sem_activity * 0.1))
-        sem_color = (255, 80, 140, 76)  # 30% opacity
-        pygame.draw.circle(sem_surf, sem_color, center, sem_radius)
-        screen.blit(sem_surf, (0, 0))
-    
-    if proc_activity > 0.01:
-        # Bright Cyan/Turquoise layer (Ollama sounds) - smallest
-        proc_surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        proc_radius = int(ball_radius * (0.8 + proc_activity * 0.2))
-        proc_color = (0, 255, 200, 76)  # Bright cyan - 30% opacity
-        pygame.draw.circle(proc_surf, proc_color, center, proc_radius)
-        screen.blit(proc_surf, (0, 0))
-    
+    for layer, radius, color in ring_sizes():
+        if radius > 0:
+            surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            pygame.draw.circle(surf, color + (76,), center, int(radius))   # 30 % opacity
+            screen.blit(surf, (0, 0))
+    pygame.draw.circle(screen, (150,150,160), center, int(40 + cpu_pct * 2), width=1)
+
     # Audio test button
     btn_color = (50,100,120)
     pygame.draw.rect(screen, btn_color, audio_test_btn, border_radius=5)
@@ -1682,10 +1708,10 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*proc_val), S3_Y + SL_H//2), KNOB_R)
 
     # label values
-    screen.blit(small.render(f"VOICE {voice_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S4_Y))
-    screen.blit(small.render(f"DRONE {drone_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S1_Y))
-    screen.blit(small.render(f"SEM {sem_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S2_Y))
-    screen.blit(small.render(f"PROC {proc_val:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S3_Y))
+    screen.blit(small.render(f"VOICE {voice_val*SLIDER_MAX:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S4_Y))
+    screen.blit(small.render(f"DRONE {drone_val*SLIDER_MAX:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S1_Y))
+    screen.blit(small.render(f"SEM {sem_val*SLIDER_MAX:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S2_Y))
+    screen.blit(small.render(f"PROC {proc_val*SLIDER_MAX:.2f}", True, (200,200,200)), (MARGIN + SL_W + 12, S3_Y))
 
     # Ollama response display (MORE SPACE for longer responses)
     if last_ollama_response:
@@ -1730,6 +1756,7 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     if AUDIO_BACKEND.lower() == "offline":
         status += "  [AUDIO OFFLINE]"
     screen.blit(small.render(status, True, (200,200,200)), (MARGIN, 20))
+    draw_legend(MARGIN, 70, cpu_pct)
     # Show audio backend in top-right
     backend_info = f"Audio: {AUDIO_BACKEND}   Model: {LLM_TALK_MODEL or 'none (heuristics)'}"
     info_surf = small.render(backend_info, True, (160,160,180))
@@ -1758,6 +1785,8 @@ ball_radius = ball_radius_base
 _demo_text = os.environ.get("DADA_DEMO_TEXT", "").strip()
 _quit_after = float(os.environ.get("DADA_QUIT_AFTER", "0") or 0)
 _t_start = time.time()
+# DADA_SNAPSHOT=8 saves the window to logs/snapshot.png after 8 s (layout checks)
+_snapshot_at = float(os.environ.get("DADA_SNAPSHOT", "0") or 0)
 
 # Variables modified in event handlers: ENABLE_RESPONSE_CHORDS, tts_current_voice
 while running:
@@ -1765,6 +1794,10 @@ while running:
         log(f"[DEMO] sending: {_demo_text}")
         threading.Thread(target=semantic_sonify, args=(_demo_text,), daemon=True).start()
         _demo_text = ""
+    if _snapshot_at and time.time() - _t_start > _snapshot_at:
+        pygame.image.save(screen, "logs/snapshot.png")
+        log("[DEMO] window saved to logs/snapshot.png")
+        _snapshot_at = 0
     if _quit_after and time.time() - _t_start > _quit_after:
         log("[DEMO] time is up, quitting")
         running = False
