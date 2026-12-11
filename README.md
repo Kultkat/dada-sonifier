@@ -1,30 +1,36 @@
-# Semantic Dada Sonifier — Starter Project
+# Semantic Dada Sonifier
 
-This project is a minimal, stable base for the Semantic Dada Sonifier pipeline.  
-It contains:
-
-- Clean project structure  
-- Requirements  
-- VS Code task  
-- Git ignore rules  
-- A starter Python script at `src/generate_sound.py`
+Type text and the program turns it into sound live: a drone, chords made from
+your words, a synthesized voice, and synth sounds designed by a local AI model
+(Ollama). Everything is synthesized with pyo. **What it is and how it works:**
+see [ABOUT.md](ABOUT.md).
 
 ## Run it
 
-Prereqs (Ubuntu):
-- Python 3.11+ recommended
-- For full audio engine, install system libs, then pyo in your venv
+```bash
+cd /home/user/dada-sonifier
+./run.sh
+```
 
-Setup and run:
+`run.sh` picks the first Python that has pygame (`~/coqui-env`, then
+`~/ollama-env`, then the system Python), sets `PA_ALSA_PLUGHW=1` for audio, and
+logs to `logs/run_<timestamp>.log` (`logs/latest.log` is the newest).
+After a reboot, `./start_after_reboot.sh` also starts Ollama and tests audio.
+
+### Setting up a fresh environment
+
+Prereqs (Ubuntu): Python 3.11+, the pyo system libraries (see below), and
+optionally [Ollama](https://ollama.com) with `tinyllama` and `codellama:7b`.
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv ~/coqui-env
+source ~/coqui-env/bin/activate
 pip install --upgrade pip wheel setuptools
 pip install -r requirements.txt
+pip install ollama          # optional, for the AI stages
 
 # If pyo install fails, see the install notes printed by the program
-python generate_sound.py
+./run.sh
 ```
 
 ## Using the Interface
@@ -65,7 +71,7 @@ sudo apt-get install -y \
 	libsndfile1-dev libsamplerate0-dev libfftw3-dev libavcodec-dev \
 	libavformat-dev libavutil-dev libswscale-dev
 
-source venv/bin/activate
+source ~/coqui-env/bin/activate
 pip install pyo
 ```
 
