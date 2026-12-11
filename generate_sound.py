@@ -101,6 +101,9 @@ log(f"CodeLlama Stage 2: {'ENABLED (slow but intelligent)' if CODELLAMA_ENABLED 
 # CHORD GENERATION: Toggle LLM response sonification (can cause buffer underruns)
 # Set to False to disable chord generation and eliminate underrun "beat"
 ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may have minor audio artifacts)
+# SPEAK INPUT: say what the user typed, right away, in its own voice (button "Speak input")
+SPEAK_INPUT = os.environ.get("DADA_SPEAK_INPUT", "1") != "0"
+tts_lock = threading.Lock()   # one speech rendering at a time (user voice + model voice)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
 COQUI_TTS = False
@@ -802,15 +805,16 @@ def synthesize_tts_to_wav(text, filename, rate=150, voice_idx=None):
             tts_current_voice = (tts_current_voice + 1) % len(tts_voices)
             log(f"[TTS] Using voice {tts_current_voice}/{len(tts_voices)}: {voice_name}")
         
-        tts_engine.setProperty('rate', rate)
-        tts_engine.setProperty('volume', 0.7)  # Slightly lower for reverb headroom
-        
-        if voice_idx is not None:
-            tts_engine.setProperty('voice', voice_idx)
-        
-        tts_engine.save_to_file(text, filename)
-        tts_engine.runAndWait()
-        
+        with tts_lock:   # the engine is shared by the user's voice and the model's voice
+            tts_engine.setProperty('rate', rate)
+            tts_engine.setProperty('volume', 0.7)  # Slightly lower for reverb headroom
+
+            if voice_idx is not None:
+                tts_engine.setProperty('voice', voice_idx)
+
+            tts_engine.save_to_file(text, filename)
+            tts_engine.runAndWait()
+
         # Verify file was created
         if os.path.exists(filename):
             log(f"[TTS] ✓ Saved to {filename}")
@@ -821,6 +825,38 @@ def synthesize_tts_to_wav(text, filename, rate=150, voice_idx=None):
     except Exception as e:
         log(f"[TTS] ✗ Error: {e}")
         return False
+
+def _pick_input_voice():
+    """A fixed voice for the user's own words, different from the model's rotation.
+    Override with DADA_INPUT_VOICE (a name from `say -v ?` on macOS)."""
+    if not tts_voices:
+        return None, ""
+    wanted = [os.environ.get("DADA_INPUT_VOICE", ""), "Samantha", "Daniel", "Karen", "Moira", "Fred"]
+    for name in wanted:
+        if not name:
+            continue
+        for v in tts_voices:
+            if v.name.split(" (")[0].lower() == name.lower():
+                return v.id, v.name
+    return tts_voices[0].id, tts_voices[0].name
+
+INPUT_VOICE_ID, INPUT_VOICE_NAME = _pick_input_voice()
+
+def speak_user_input(text):
+    """Say what the user typed, right away (fills the wait for the model)."""
+    if not (PYTTSX3 and SPEAK_INPUT and text.strip()):
+        return
+    try:
+        fd, wav = tempfile.mkstemp(prefix="dada_input_", suffix=".wav")
+        os.close(fd); os.remove(wav)
+        log(f"[INPUT-VOICE] {INPUT_VOICE_NAME}: '{text[:60]}'")
+        if synthesize_tts_to_wav(text, wav, rate=150, voice_idx=INPUT_VOICE_ID):
+            # light reverb only: the letter effects are reserved for the model's voice
+            play_tts_wav_via_pyo(wav, route_through_fx=True, text_effects={})
+        if os.path.exists(wav):
+            os.remove(wav)
+    except Exception as e:
+        log(f"✗ [INPUT-VOICE] {e}")
 
 def analyze_text_for_effects(text):
     """Analyze entire text to determine which effects to apply (simplified)
@@ -1121,6 +1157,10 @@ class _WaitingTension:
 # -------------------------
 def semantic_sonify(text):
     prune_active()
+
+    # Say what the user typed (own thread: chords and the model start at the same time)
+    if SPEAK_INPUT:
+        threading.Thread(target=speak_user_input, args=(text,), daemon=True).start()
     
     # EVOLVE DRONE: Each prompt shifts the background to "next level"
     evolve_drone()
@@ -1369,6 +1409,8 @@ voice_prev_btn = pygame.Rect(BTN_X, 835, 75, 30)
 voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
 # Chord toggle button (NEW - prevents underruns)
 chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
+# Speak-input toggle: say what the user typed (left of the button column)
+speak_input_btn = pygame.Rect(BTN_X - 180, 700, 160, 35)
 # Ollama response display
 last_ollama_response = ""
 last_model_info = ""  # e.g. "qwen/qwen3.5-4b · 4.2s"
@@ -1472,6 +1514,14 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     pygame.draw.rect(screen, chord_border, chord_toggle_btn, width=2, border_radius=5)
     chord_txt = small.render("♪ Chords ON" if ENABLE_RESPONSE_CHORDS else "♪ Chords OFF", True, (240,240,240))
     screen.blit(chord_txt, (chord_toggle_btn.x + 28, chord_toggle_btn.y + 10))
+
+    # Speak-input toggle (say what you type)
+    sp_color = (50,120,50) if SPEAK_INPUT else (120,50,50)
+    sp_border = (100,200,100) if SPEAK_INPUT else (200,100,100)
+    pygame.draw.rect(screen, sp_color, speak_input_btn, border_radius=5)
+    pygame.draw.rect(screen, sp_border, speak_input_btn, width=2, border_radius=5)
+    sp_txt = small.render("Speak input ON" if SPEAK_INPUT else "Speak input OFF", True, (240,240,240))
+    screen.blit(sp_txt, (speak_input_btn.centerx - sp_txt.get_width() // 2, speak_input_btn.y + 10))
 
     # draw sliders
     # Voice slider
@@ -1659,6 +1709,10 @@ while running:
                     log(f"[TTS] Voice changed to #{tts_current_voice}: {voice_name}")
                     continue
             # Chord toggle button click
+            if speak_input_btn.collidepoint(mx,my):
+                SPEAK_INPUT = not SPEAK_INPUT
+                log(f"[INPUT-VOICE] Speak input {'ENABLED' if SPEAK_INPUT else 'DISABLED'}")
+                continue
             if chord_toggle_btn.collidepoint(mx,my):
                 ENABLE_RESPONSE_CHORDS = not ENABLE_RESPONSE_CHORDS
                 status = "ENABLED" if ENABLE_RESPONSE_CHORDS else "DISABLED"
