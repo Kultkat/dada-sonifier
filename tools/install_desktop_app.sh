@@ -21,7 +21,8 @@ SCRIPT=$(cat <<EOF
 on run
   set alreadyRunning to (do shell script "pgrep -f [g]enerate_sound.py >/dev/null && echo yes || echo no")
   if alreadyRunning is "no" then
-    do shell script "cd " & quoted form of "$DIR" & " && nohup ./run.sh > /dev/null 2>&1 &"
+    -- only run.sh goes to the background ('cd && run &' would keep this app waiting forever)
+    do shell script "cd " & quoted form of "$DIR" & " && (nohup ./run.sh > /dev/null 2>&1 < /dev/null &)"
   end if
 end run
 EOF
