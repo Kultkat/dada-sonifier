@@ -1,0 +1,164 @@
+"""
+dada_net.py - lets several Dada Sonifiers talk to each other over the network.
+
+Works over Wi-Fi or an Ethernet/Thunderbolt cable (same code), stdlib only.
+
+How it works
+- Every sonifier broadcasts a small "hello" every few seconds on UDP port
+  47474, so computers find each other automatically (no IP addresses to type).
+- A reply is passed to ONE other computer: the next one in a ring sorted by
+  name. That computer answers and passes it on, so a single conversation
+  travels around the room instead of everyone answering everyone.
+- Every conversation carries a hop counter and stops after MAX_HOPS turns.
+- A computer with the network switched off is skipped by the others.
+
+Settings (environment variables)
+  DADA_NAME        name shown to the others (default: the Mac's host name)
+  DADA_NET_PORT    UDP port (default 47474) - all computers must use the same
+  DADA_NET_PEERS   extra addresses to send to, e.g. "192.168.1.5,192.168.1.6"
+                   (only needed if a network blocks broadcasts)
+  DADA_NET_HOPS    turns per conversation before it stops (default 12)
+"""
+
+import json
+import os
+import socket
+import threading
+import time
+import uuid
+
+PORT = int(os.environ.get("DADA_NET_PORT", "47474"))
+MAX_HOPS = int(os.environ.get("DADA_NET_HOPS", "12"))
+HELLO_EVERY = 3.0      # seconds between "I'm here" messages
+PEER_TIMEOUT = 10.0    # a peer not heard from for this long is gone
+
+
+def _local_ip():
+    """The address this Mac uses on the local network (no packet is sent)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.1.1", 9))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+class DadaNet:
+    def __init__(self, on_turn, name=None, model="", log=print):
+        """on_turn(text, sender_name, sender_model, hop) is called when it is our turn."""
+        self.on_turn = on_turn
+        self.log = log
+        self.id = uuid.uuid4().hex[:12]
+        self.name = name or os.environ.get("DADA_NAME") or socket.gethostname().split(".")[0]
+        self.model = model
+        self.enabled = False
+        self.peers = {}                 # id -> {name, model, ip, seen, on}
+        self.last_from = ""             # for the UI
+        self._seen_msgs = []            # recent message ids (a broadcast can arrive twice)
+        self._lock = threading.Lock()
+        self.ip = _local_ip()
+        self.targets = ["255.255.255.255"]
+        if self.ip.count(".") == 3 and not self.ip.startswith("127."):
+            self.targets.append(self.ip.rsplit(".", 1)[0] + ".255")   # subnet broadcast (/24)
+        self.targets += [p.strip() for p in os.environ.get("DADA_NET_PEERS", "").split(",") if p.strip()]
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.sock.bind(("", PORT))
+        threading.Thread(target=self._listen, daemon=True).start()
+        threading.Thread(target=self._hello_loop, daemon=True).start()
+        self.log(f"[NET] ready as '{self.name}' ({self.ip}), UDP port {PORT}, network OFF")
+
+    # ---- sending -----------------------------------------------------------
+    def _send(self, msg):
+        data = json.dumps(msg).encode("utf-8")
+        for t in self.targets:
+            try:
+                self.sock.sendto(data, (t, PORT))
+            except OSError:
+                pass
+
+    def _hello_loop(self):
+        while True:
+            self._send({"type": "hello", "id": self.id, "name": self.name,
+                        "model": self.model, "on": self.enabled})
+            time.sleep(HELLO_EVERY)
+
+    def set_enabled(self, on):
+        self.enabled = bool(on)
+        self._send({"type": "hello", "id": self.id, "name": self.name,
+                    "model": self.model, "on": self.enabled})
+        self.log(f"[NET] network {'ON' if self.enabled else 'OFF'}")
+
+    def active_peers(self):
+        now = time.time()
+        with self._lock:
+            return {pid: p for pid, p in self.peers.items()
+                    if p["on"] and now - p["seen"] < PEER_TIMEOUT}
+
+    def next_peer(self):
+        """The next computer after us in the ring (sorted by name, then id)."""
+        peers = self.active_peers()
+        if not peers:
+            return None
+        ring = sorted([(p["name"], pid) for pid, p in peers.items()] + [(self.name, self.id)])
+        i = ring.index((self.name, self.id))
+        return ring[(i + 1) % len(ring)][1]
+
+    def pass_turn(self, text, hop):
+        """Send our reply to the next computer. Returns its name, or None."""
+        if not self.enabled or hop >= MAX_HOPS or not text.strip():
+            if self.enabled and hop >= MAX_HOPS:
+                self.log(f"[NET] conversation ended after {hop} turns")
+            return None
+        to = self.next_peer()
+        if not to:
+            return None
+        msg_id = uuid.uuid4().hex[:12]
+        self._send({"type": "turn", "id": self.id, "name": self.name, "model": self.model,
+                    "to": to, "text": text[:600], "hop": hop + 1, "msg": msg_id})
+        name = self.peers.get(to, {}).get("name", "?")
+        self.log(f"[NET] -> {name} (turn {hop + 1}/{MAX_HOPS}): {text[:60]}")
+        return name
+
+    # ---- receiving ---------------------------------------------------------
+    def _listen(self):
+        while True:
+            try:
+                data, (ip, _) = self.sock.recvfrom(65536)
+                msg = json.loads(data.decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            sender = msg.get("id")
+            if not sender or sender == self.id:
+                continue
+            with self._lock:
+                self.peers[sender] = {"name": msg.get("name", "?"), "model": msg.get("model", ""),
+                                      "ip": ip, "seen": time.time(),
+                                      "on": msg.get("on", True) if msg.get("type") == "hello"
+                                      else True}
+            if msg.get("type") != "turn" or msg.get("to") != self.id:
+                continue
+            if msg.get("msg") in self._seen_msgs:          # same message via two broadcasts
+                continue
+            self._seen_msgs = (self._seen_msgs + [msg.get("msg")])[-50:]
+            if not self.enabled:
+                continue
+            self.last_from = msg.get("name", "?")
+            self.log(f"[NET] <- {self.last_from} (turn {msg.get('hop')}): {msg.get('text', '')[:60]}")
+            try:
+                self.on_turn(msg.get("text", ""), self.last_from, msg.get("model", ""), int(msg.get("hop", 1)))
+            except Exception as e:
+                self.log(f"[NET] turn handler failed: {e}")
+
+    def status(self):
+        n = len(self.active_peers())
+        if not self.enabled:
+            return f"Network OFF  ({n} peer{'s' if n != 1 else ''} on)"
+        s = f"Network ON · {n} peer{'s' if n != 1 else ''}"
+        return s + (f" · last from {self.last_from}" if self.last_from else "")

@@ -1155,11 +1155,13 @@ class _WaitingTension:
 # -------------------------
 # Top-level semantic sonify (runs in background so GUI stays responsive)
 # -------------------------
-def semantic_sonify(text):
+def semantic_sonify(text, hop=0, from_peer=None):
+    """hop/from_peer are set when the text arrived from another computer (dada_net)."""
     prune_active()
 
-    # Say what the user typed (own thread: chords and the model start at the same time)
-    if SPEAK_INPUT:
+    # Say what the user typed (own thread: chords and the model start at the same time).
+    # Text from another computer was already spoken there, so it is not repeated.
+    if SPEAK_INPUT and not from_peer:
         threading.Thread(target=speak_user_input, args=(text,), daemon=True).start()
     
     # EVOLVE DRONE: Each prompt shifts the background to "next level"
@@ -1277,6 +1279,7 @@ Keep responses SHORT (under 50 words). Be conversational and engaging."""
                 if not r.ok:
                     last_ollama_response = f"⚠️ no reply from {r.model or 'the model'} ({r.seconds:.0f}s)"
                     log(f"✗ [LLM] Stage 1 got no answer after {r.seconds:.1f}s")
+                    net_pass_on(text, hop)      # keep a network conversation alive
                     return
                 content = r.text
 
@@ -1366,6 +1369,9 @@ Generate ONLY the Python function code for the requested instrument/sound."""
                     tts_worker_then_play(content, True)
                     log(f"[TTS] ✓ Stage 3 COMPLETE - Voice finished playing")
                     time.sleep(0.5)  # Extra pause before Stage 4
+
+                # NETWORK: our reply becomes the next computer's input (if Network is ON)
+                net_pass_on(content, hop)
                 
                 # STAGE 4: Text sonification (rhythmic chords with meter)
                 # This respects the A/E/I/O/U patterns and punctuation timing
@@ -1376,6 +1382,36 @@ Generate ONLY the Python function code for the requested instrument/sound."""
             log(f"✗ [Ollama] Error generating response: {e}")
     else:
         log("[Ollama] Not available - skipping LLM response generation")
+
+# -------------------------
+# NETWORK: several sonifiers talking to each other (see dada_net.py)
+# -------------------------
+NET_GAP = float(os.environ.get("DADA_NET_GAP", "3"))   # pause before passing the turn on
+_net_turn_lock = threading.Lock()                       # handle incoming turns one at a time
+
+def _on_net_turn(text, sender, sender_model, hop):
+    """Another computer passed us its reply: it becomes our input."""
+    def work():
+        with _net_turn_lock:
+            semantic_sonify(text, hop=hop, from_peer=sender)
+    threading.Thread(target=work, daemon=True).start()
+
+def net_pass_on(text, hop):
+    """After we have spoken, hand our words to the next computer in the ring."""
+    if NET is None or not NET.enabled:
+        return
+    def later():
+        time.sleep(NET_GAP)
+        NET.pass_turn(text, hop)
+    threading.Thread(target=later, daemon=True).start()
+
+try:
+    import dada_net
+    NET = dada_net.DadaNet(_on_net_turn, model=LLM_TALK_MODEL, log=log)
+    NET.set_enabled(os.environ.get("DADA_NET", "0") == "1")
+except Exception as e:
+    NET = None
+    log(f"✗ [NET] network not available: {e}")
 
 # -------------------------
 # Pygame UI: BIGGER window + ball + MIXER SLIDERS + text input box
@@ -1411,6 +1447,8 @@ voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
 chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
 # Speak-input toggle: say what the user typed (left of the button column)
 speak_input_btn = pygame.Rect(BTN_X - 180, 700, 160, 35)
+# Network toggle: talk with the other sonifiers in the room
+net_btn = pygame.Rect(BTN_X - 180, 745, 160, 35)
 # Ollama response display
 last_ollama_response = ""
 last_model_info = ""  # e.g. "qwen/qwen3.5-4b · 4.2s"
@@ -1522,6 +1560,16 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     pygame.draw.rect(screen, sp_border, speak_input_btn, width=2, border_radius=5)
     sp_txt = small.render("Speak input ON" if SPEAK_INPUT else "Speak input OFF", True, (240,240,240))
     screen.blit(sp_txt, (speak_input_btn.centerx - sp_txt.get_width() // 2, speak_input_btn.y + 10))
+
+    # Network toggle + status (how many other sonifiers, who spoke last)
+    if NET is not None:
+        net_on = NET.enabled
+        pygame.draw.rect(screen, (40,90,140) if net_on else (70,70,80), net_btn, border_radius=5)
+        pygame.draw.rect(screen, (110,170,240) if net_on else (130,130,140), net_btn, width=2, border_radius=5)
+        nt = small.render("Network ON" if net_on else "Network OFF", True, (240,240,240))
+        screen.blit(nt, (net_btn.centerx - nt.get_width() // 2, net_btn.y + 10))
+        st = small.render(NET.status(), True, (150,190,230) if net_on else (150,150,160))
+        screen.blit(st, (WIDTH - st.get_width() - 20, 44))
 
     # draw sliders
     # Voice slider
@@ -1709,6 +1757,9 @@ while running:
                     log(f"[TTS] Voice changed to #{tts_current_voice}: {voice_name}")
                     continue
             # Chord toggle button click
+            if NET is not None and net_btn.collidepoint(mx,my):
+                NET.set_enabled(not NET.enabled)
+                continue
             if speak_input_btn.collidepoint(mx,my):
                 SPEAK_INPUT = not SPEAK_INPUT
                 log(f"[INPUT-VOICE] Speak input {'ENABLED' if SPEAK_INPUT else 'DISABLED'}")
