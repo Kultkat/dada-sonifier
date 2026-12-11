@@ -210,6 +210,60 @@ except Exception as e:
 print(f"TTS: {'{0} English voices'.format(len(tts_voices)) if PYTTSX3 else 'disabled'}", flush=True)
 
 # -------------------------
+# LANGUAGES: the dropdown picks the language the model answers in, and the voices.
+# The macOS voices are built in (no download, almost no CPU).
+# -------------------------
+LANG_NAMES = {"en": "English", "de": "Deutsch", "fr": "Français", "es": "Español",
+              "it": "Italiano", "pt": "Português", "nl": "Nederlands", "sv": "Svenska",
+              "fi": "Suomi", "pl": "Polski", "tr": "Türkçe", "ru": "Russian",
+              "ja": "Japanese", "zh": "Chinese", "ko": "Korean", "mix": "Mix (random)"}
+LANG_FOR_PROMPT = {"de": "German", "fr": "French", "es": "Spanish", "it": "Italian",
+                   "pt": "Portuguese", "nl": "Dutch", "sv": "Swedish", "fi": "Finnish",
+                   "pl": "Polish", "tr": "Turkish", "ru": "Russian", "ja": "Japanese",
+                   "zh": "Chinese", "ko": "Korean"}
+# The novelty voices SING any text (with English pronunciation): part of every language
+SINGERS = ["Good News", "Bad News", "Cellos", "Organ", "Bells"]
+_english_voices = list(tts_voices)
+voices_by_lang = {}
+for _v in (all_voices if PYTTSX3 else []):
+    _code = str((getattr(_v, "languages", None) or ["??"])[0])[:2].lower()
+    voices_by_lang.setdefault(_code, []).append(_v)
+_singer_voices = [v for v in _english_voices if v.name in SINGERS]
+LANGUAGES = [c for c in LANG_NAMES if c in voices_by_lang] + ["mix"]
+CURRENT_LANG = [os.environ.get("DADA_LANG", "en")]
+if CURRENT_LANG[0] not in LANGUAGES:
+    CURRENT_LANG[0] = "en"
+
+def voices_for(lang):
+    if lang == "en" or lang not in voices_by_lang:
+        return list(_english_voices)
+    return voices_by_lang[lang] + _singer_voices
+
+def set_language(lang):
+    """Switch the reply voices (and the model's answer language)."""
+    global tts_current_voice
+    CURRENT_LANG[0] = lang
+    if lang != "mix":
+        tts_voices[:] = voices_for(lang)
+        tts_current_voice = MODEL_SEED % len(tts_voices) if tts_voices else 0
+    log(f"[LANG] {LANG_NAMES.get(lang, lang)} - {len(tts_voices)} voices")
+
+def reply_language():
+    """The language for the next answer ('mix' picks one at random each time)."""
+    if CURRENT_LANG[0] == "mix":
+        return random.choice([c for c in LANGUAGES if c != "mix"])
+    return CURRENT_LANG[0]
+
+def voice_for_reply(lang):
+    """In mix mode: a random voice of that language (or a singer); else the rotation."""
+    if CURRENT_LANG[0] == "mix":
+        return random.choice(voices_for(lang)).id
+    return None
+
+if CURRENT_LANG[0] != "en":
+    set_language(CURRENT_LANG[0])
+
+# -------------------------
 # Boot pyo server (must be before creating audio objects)
 # -------------------------
 def boot_server_try():
@@ -664,38 +718,42 @@ def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, temp
     # LONGER DURATION: increased multiplier from 0.45 to 0.8 for longer chords
     base_dur = max(2.0, min(len(word)*0.8, 15.0))
     dur = base_dur / tempo_scale
-    env = Fader(fadein=0.12, fadeout=dur*0.45, dur=dur).play()
+    bright = max(0.0, min(1.0, (len(word) - 3) / 7.0))     # 3 letters -> 0, 10+ -> 1
+    env = Fader(fadein=0.12 + 0.6 * (1 - bright), fadeout=dur*0.45, dur=dur).play()  # soft words swell in
     glide = max(0.5, dur*0.22)
     voices = []
     
-    # DIVERSE SYNTHESIS with 6 distinct types for variety!
+    # WORD LENGTH -> TIMBRE: short words are soft (pads, slow attack),
+    # long words get brighter and more bell-like (FM bells, plucks).
+    #          pluck          pad                  noise  bell             bass  supersaw
+    weights = [0.6 * bright, 1.4 * (1 - bright) + 0.2, 0.5, 1.2 * bright ** 2, 0.5, 0.2 + 0.4 * bright]
     for midi_val, cents in chord[:4]:  # Limit to 4 notes to prevent overload
         freq = midi_to_freq_with_cents(midi_val, cents)
         sig = SigTo(value=freq, time=glide, init=freq)
-        r = random.random()
-        if r < 0.16:
-            # 1. Plucky string - bright attack
-            pluck = Blit(freq=sig*random.uniform(0.99,1.01), harms=random.randint(6,12), mul=0.04)
+        kind = random.choices(range(6), weights=weights)[0]
+        if kind == 0:
+            # 1. Plucky string - more harmonics for longer words
+            pluck = Blit(freq=sig*random.uniform(0.99,1.01), harms=3 + int(9 * bright), mul=0.04)
             pad = Sine(freq=sig*0.5, mul=0.02)
             src = (pluck + pad) * env * layer * MASTER_MUL
-        elif r < 0.33:
+        elif kind == 1:
             # 2. Soft pad - smooth sustain
             s1 = Sine(freq=sig, mul=0.025)
             s2 = Sine(freq=sig*1.01, mul=0.025)  # Slight detune for width
             src = (s1 + s2) * env * layer * MASTER_MUL
-        elif r < 0.50:
+        elif kind == 2:
             # 3. Filtered noise texture - atmospheric
             n1 = Biquad(Noise(mul=0.04), freq=sig*random.uniform(1.5,3.0), q=2.5)
             src = n1 * env * layer * MASTER_MUL
-        elif r < 0.66:
-            # 4. Bright FM bell - metallic
-            src = FM(carrier=sig, ratio=random.uniform(2.1,3.8), index=random.uniform(4.0,8.0), mul=0.045) * env * layer * MASTER_MUL
-        elif r < 0.83:
-            # 5. Dark FM bass - growling
-            src = FM(carrier=sig*0.5, ratio=random.uniform(0.5,1.5), index=random.uniform(2.0,5.0), mul=0.05) * env * layer * MASTER_MUL
+        elif kind == 3:
+            # 4. FM bell - the longer the word, the more metallic
+            src = FM(carrier=sig, ratio=random.uniform(2.1,3.8), index=1.5 + 6.0 * bright, mul=0.04) * env * layer * MASTER_MUL
+        elif kind == 4:
+            # 5. Dark FM bass - growling only for long words
+            src = FM(carrier=sig*0.5, ratio=random.uniform(0.5,1.5), index=1.0 + 3.5 * bright, mul=0.05) * env * layer * MASTER_MUL
         else:
             # 6. Detuned supersaw - thick analog
-            src = SuperSaw(freq=sig, detune=random.uniform(0.15,0.45), bal=0.5, mul=0.035) * env * layer * MASTER_MUL
+            src = SuperSaw(freq=sig, detune=random.uniform(0.15,0.45), bal=0.3 + 0.3 * bright, mul=0.035) * env * layer * MASTER_MUL
         panpos = random.random()
         out = Pan(src, pan=panpos).out()
         # Send to the SHARED echo/reverb (only while the chord sounds, see _update_fx_bus)
@@ -894,7 +952,12 @@ def speak_user_input(text):
         fd, wav = tempfile.mkstemp(prefix="dada_input_", suffix=".wav")
         os.close(fd); os.remove(wav)
         log(f"[INPUT-VOICE] {INPUT_VOICE_NAME}: '{text[:60]}'")
-        if synthesize_tts_to_wav(text, wav, rate=150, voice_idx=INPUT_VOICE_ID):
+        voice = INPUT_VOICE_ID
+        if CURRENT_LANG[0] not in ("en", "mix"):        # a speaking (not singing) voice
+            talkers = [v for v in voices_by_lang.get(CURRENT_LANG[0], []) if v.name not in SINGERS]
+            if talkers:
+                voice = talkers[0].id
+        if synthesize_tts_to_wav(text, wav, rate=150, voice_idx=voice):
             # light reverb only: the letter effects are reserved for the model's voice
             # your own phrase gets the effects its vowels ask for (see the FX slider)
             play_tts_wav_via_pyo(wav, route_through_fx=True,
@@ -982,7 +1045,7 @@ def play_tts_wav_via_pyo(filepath, route_through_fx=True, text_effects=None):
     except Exception as e:
         log(f"✗ [TTS] Playback error: {e}")
 
-def tts_worker_then_play(text, route_fx=True):
+def tts_worker_then_play(text, route_fx=True, voice=None):
     """Generate TTS for ENTIRE sentence as one continuous stream (no word-by-word clicks!)"""
     if not PYTTSX3:
         return
@@ -997,7 +1060,7 @@ def tts_worker_then_play(text, route_fx=True):
         os.close(fd); os.remove(tts_wav)
 
         # Generate TTS for FULL SENTENCE at once, with the next voice in the rotation
-        synthesize_tts_to_wav(text, tts_wav, rate=120)
+        synthesize_tts_to_wav(text, tts_wav, rate=120, voice_idx=voice)
         
         # Wait for file to be fully written (check in loop with timeout)
         max_wait = 20  # 2 seconds max
@@ -1325,6 +1388,9 @@ When the user's input is vague: Ask a friendly question to understand better - b
 
 Keep responses SHORT (under 50 words). Be conversational and engaging."""
 
+                lang = reply_language()
+                if lang != "en":
+                    system_prompt += f"\n\nAlways answer in {LANG_FOR_PROMPT.get(lang, lang)}."
                 messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": text}
@@ -1425,7 +1491,7 @@ Generate ONLY the Python function code for the requested instrument/sound."""
                 if PYTTSX3:
                     log(f"[TTS] Stage 3 - Speaking response with effects...")
                     log(f"[TTS] ▶ Starting TTS playback (blocking until complete)...")
-                    tts_worker_then_play(content, True)
+                    tts_worker_then_play(content, True, voice=voice_for_reply(lang))
                     log(f"[TTS] ✓ Stage 3 COMPLETE - Voice finished playing")
                     time.sleep(0.5)  # Extra pause before Stage 4
 
@@ -1520,6 +1586,31 @@ audio_test_btn = pygame.Rect(BTN_X, _row(S4_Y), 160, BTN_H)
 record_btn = pygame.Rect(BTN_X, _row(S1_Y), 160, BTN_H)
 stop_record_btn = pygame.Rect(BTN_X, _row(S2_Y), 160, BTN_H)
 chord_toggle_btn = pygame.Rect(BTN_X, _row(S3_Y), 160, BTN_H)
+lang_btn = pygame.Rect(BTN_X2, _row(S3_Y), 160, BTN_H)   # language dropdown (opens upwards)
+lang_menu_open = False
+LANG_ROW_H = 24
+
+def lang_menu_rows():
+    """(rect, code) for every language in the open dropdown."""
+    top = lang_btn.y - LANG_ROW_H * len(LANGUAGES) - 4
+    return [(pygame.Rect(lang_btn.x, top + i * LANG_ROW_H, lang_btn.w, LANG_ROW_H), c)
+            for i, c in enumerate(LANGUAGES)]
+
+def draw_lang_dropdown():
+    pygame.draw.rect(screen, (70,55,110), lang_btn, border_radius=5)
+    pygame.draw.rect(screen, (150,130,210), lang_btn, width=2, border_radius=5)
+    label = small.render(f"{LANG_NAMES.get(CURRENT_LANG[0], CURRENT_LANG[0])}  ▲", True, (240,240,240))
+    screen.blit(label, (lang_btn.centerx - label.get_width() // 2, lang_btn.centery - label.get_height() // 2))
+    if lang_menu_open:
+        rows = lang_menu_rows()
+        box = rows[0][0].unionall([r for r, _ in rows])
+        pygame.draw.rect(screen, (30,26,44), box.inflate(4, 4), border_radius=5)
+        mx, my = pygame.mouse.get_pos()
+        for r, code in rows:
+            hot = r.collidepoint(mx, my)
+            if hot or code == CURRENT_LANG[0]:
+                pygame.draw.rect(screen, (90,70,150) if hot else (60,50,95), r)
+            screen.blit(small.render(LANG_NAMES.get(code, code), True, (235,235,245)), (r.x + 10, r.y + 3))
 voice_prev_btn = pygame.Rect(BTN_X2, _row(S4_Y), 75, BTN_H)
 voice_next_btn = pygame.Rect(BTN_X2 + 85, _row(S4_Y), 75, BTN_H)
 speak_input_btn = pygame.Rect(BTN_X2, _row(S1_Y), 160, BTN_H)
@@ -1579,23 +1670,53 @@ def ring_sizes():
         ("voice", min(230, 70 * VOICES_SPEAKING[0] * float(VOICE_MUL.value)), RING_COLORS["voice"]),
     ]
 
+_RING_SPRITE = None
+_ring_cache = {}
+
+def _ring_sprite():
+    """One smooth white 'light disc' (512 px), made once: a bright rim fading
+    to a faint centre, with a soft anti-aliased edge. Every ring is a scaled,
+    coloured copy of it."""
+    global _RING_SPRITE
+    if _RING_SPRITE is None:
+        import numpy as np
+        N = 512
+        y, x = np.mgrid[0:N, 0:N]
+        d = np.hypot(x - (N - 1) / 2, y - (N - 1) / 2) / (N / 2)       # 0 centre .. 1 edge
+        rim = np.clip((d - 0.7) / 0.3, 0, 1)
+        level = 0.22 + 0.63 * rim * rim * (3 - 2 * rim)              # smooth rise to the rim
+        edge = np.clip((1.0 - d) * (N / 2) / 3.0, 0, 1)              # ~3 px soft edge
+        v = (255 * level * edge).astype(np.uint8)
+        _RING_SPRITE = pygame.surfarray.make_surface(np.dstack([v, v, v]))
+    return _RING_SPRITE
+
 def draw_light_ring(center, radius, color):
-    """A disc of coloured LIGHT: bright, solid rim fading to a faint centre.
-    Added (not painted) onto the screen, so overlaps mix into new colours
-    (pink + turquoise -> light violet, orange + turquoise -> pale green ...)."""
-    r = int(radius)
-    if r < 2:
+    """A disc of coloured LIGHT, added (not painted) onto the screen, so
+    overlaps mix into new colours (pink + turquoise -> lavender ...)."""
+    r = int(radius) // 2 * 2                                  # 2-px steps keep the cache small
+    if r < 4:
         return
-    surf = pygame.Surface((2 * r + 2, 2 * r + 2))
-    surf.fill((0, 0, 0))                                   # black adds nothing
-    c = (r + 1, r + 1)
-    rim = max(4, min(26, r // 3))
-    steps = 16
-    for k in range(steps + 1):                             # from the rim inwards
-        t = k / steps
-        level = 0.85 - 0.62 * t                            # 85 % at the edge -> 23 % inside
-        pygame.draw.circle(surf, tuple(int(v * level) for v in color), c, r - int(rim * t))
-    screen.blit(surf, (center[0] - r - 1, center[1] - r - 1), special_flags=pygame.BLEND_ADD)
+    key = (r, color)
+    surf = _ring_cache.get(key)
+    if surf is None:
+        if len(_ring_cache) > 300:
+            _ring_cache.clear()
+        surf = pygame.transform.smoothscale(_ring_sprite(), (2 * r, 2 * r))
+        surf.fill(color, special_flags=pygame.BLEND_MULT)     # white light -> coloured light
+        _ring_cache[key] = surf
+    screen.blit(surf, (center[0] - r, center[1] - r), special_flags=pygame.BLEND_ADD)
+
+_cpu_smooth = [0.0]
+
+def draw_cpu_ring(center, cpu_pct):
+    """CPU ring: glides to the new value (no jumps), anti-aliased line."""
+    import pygame.gfxdraw
+    _cpu_smooth[0] += (cpu_pct - _cpu_smooth[0]) * 0.06        # ~0.5 s glide at 40 fps
+    c = _cpu_smooth[0]
+    r = int(40 + c * 2)
+    col = cpu_color(c)
+    for dr in (-1, 0, 1):
+        pygame.gfxdraw.aacircle(screen, center[0], center[1], r + dr, col)
 
 def draw_legend(x, y, cpu_pct):
     """Colour legend with live numbers, under the CPU line."""
@@ -1626,7 +1747,7 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     for layer, radius, color in ring_sizes():
         if radius > 0:
             draw_light_ring(center, radius, color)
-    pygame.draw.circle(screen, cpu_color(cpu_pct), center, int(40 + cpu_pct * 2), width=3)
+    draw_cpu_ring(center, cpu_pct)
 
     # Audio test button
     btn_color = (50,100,120)
@@ -1666,7 +1787,8 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         screen.blit(next_txt, (voice_next_btn.x + 8, voice_next_btn.y + 8))
         
         # Show current voice info
-        voice_info = f"Voice {tts_current_voice+1}/{len(tts_voices)}"
+        voice_info = (f"Voice {tts_current_voice+1}/{len(tts_voices)}: {tts_voices[tts_current_voice].name.split(' (')[0]}"
+                      if CURRENT_LANG[0] != "mix" else "Voice: random per reply")
         voice_info_txt = small.render(voice_info, True, (180,180,200))
         screen.blit(voice_info_txt, (BTN_X2, S4_Y - 24))
     
@@ -1798,6 +1920,8 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         status += "  [AUDIO OFFLINE]"
     screen.blit(small.render(status, True, (200,200,200)), (MARGIN, 20))
     draw_legend(MARGIN, 70, cpu_pct)
+    if PYTTSX3:
+        draw_lang_dropdown()                     # drawn last: the open menu lies on top
     # Show audio backend in top-right
     backend_info = f"Audio: {AUDIO_BACKEND}   Model: {LLM_TALK_MODEL or 'none (heuristics)'}"
     info_surf = small.render(backend_info, True, (160,160,180))
@@ -1877,6 +2001,16 @@ while running:
                 input_text += ev.unicode
         elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             mx,my = ev.pos
+            # Language dropdown (an open menu catches every click)
+            if PYTTSX3 and lang_menu_open:
+                picked = next((c for r, c in lang_menu_rows() if r.collidepoint(mx, my)), None)
+                if picked:
+                    set_language(picked)
+                lang_menu_open = False
+                continue
+            if PYTTSX3 and lang_btn.collidepoint(mx, my):
+                lang_menu_open = True
+                continue
             # Audio test button click
             if audio_test_btn.collidepoint(mx,my):
                 log(f"Audio test clicked (backend={AUDIO_BACKEND})")
