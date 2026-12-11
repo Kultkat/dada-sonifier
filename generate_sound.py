@@ -26,8 +26,6 @@ import wave
 import contextlib
 import shutil
 from datetime import datetime
-import numpy as np
-import glob as glob_module
 
 # ensure virtualenv active; user should activate manually
 # import audio and gui libraries
@@ -93,7 +91,7 @@ log(f"CodeLlama Stage 2: {'ENABLED (slow but intelligent)' if CODELLAMA_ENABLED 
 
 # CHORD GENERATION: Toggle LLM response sonification (can cause buffer underruns)
 # Set to False to disable chord generation and eliminate underrun "beat"
-ENABLE_RESPONSE_CHORDS = False  # DISABLED - Prevents underrun clicking/ticking
+ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may have minor audio artifacts)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
 COQUI_TTS = False
@@ -272,128 +270,6 @@ from datetime import datetime
 import os
 os.makedirs("recordings", exist_ok=True)
 log(f"✓ Recording ready (press REC button to start)")
-
-# -------------------------
-# Gravitational Wave Sonification
-# -------------------------
-GW_DIR = os.path.expanduser("~/Downloads")
-gw_files = sorted(glob_module.glob(os.path.join(GW_DIR, "*.hdf5")))
-gw_file_names = [os.path.basename(f) for f in gw_files]
-gw_selected_idx = 0 if gw_files else -1
-gw_dropdown_open = False
-gw_scroll_offset = 0
-gw_strain = None
-gw_info = None
-gw_player = None
-gw_pan_obj = None
-gw_pan_val = 0.5   # center
-gw_vol_val = 0.7
-gw_loaded = False
-gw_playing = False
-gw_wav_path = os.path.join(tempfile.gettempdir(), "gw_sonification.wav")
-gw_status = "No file loaded"
-
-# pyo signals for GW pan + volume (smooth transitions)
-GW_VOL_SIG = SigTo(value=0.7, time=0.1, init=0.7)
-GW_PAN_SIG = SigTo(value=0.5, time=0.1, init=0.5)
-
-def scan_gw_files():
-    global gw_files, gw_file_names
-    gw_files = sorted(glob_module.glob(os.path.join(GW_DIR, "*.hdf5")))
-    gw_file_names = [os.path.basename(f) for f in gw_files]
-    log(f"[GW] Scanned {GW_DIR}: {len(gw_files)} HDF5 files found")
-
-def load_gw_file_thread(path):
-    """Load & process GWOSC HDF5 in background thread."""
-    global gw_strain, gw_info, gw_loaded, gw_status
-    try:
-        import h5py
-        gw_status = "Loading..."
-        log(f"[GW] Loading {os.path.basename(path)}...")
-        with h5py.File(path, "r") as f:
-            sr = int(f["strain/Strain"].shape[0] / f["meta/Duration"][()])
-            det = f["meta/Detector"][()]
-            det = det.decode() if hasattr(det, "decode") else str(det)
-            utc = f["meta/UTCstart"][()]
-            utc = utc.decode() if hasattr(utc, "decode") else str(utc)
-            total_dur = int(f["meta/Duration"][()])
-            dq = f["quality/simple/DQmask"][:]
-            # find longest good segment
-            good = (dq > 0).astype(int)
-            best_start, best_len = 0, 0
-            run_start = None
-            for i in range(len(good)):
-                if good[i] and run_start is None:
-                    run_start = i
-                elif not good[i] and run_start is not None:
-                    if (i - run_start) > best_len:
-                        best_start, best_len = run_start, i - run_start
-                    run_start = None
-            if run_start is not None and (len(good) - run_start) > best_len:
-                best_start, best_len = run_start, len(good) - run_start
-            start_sec = best_start
-            duration_sec = best_len
-            i0 = start_sec * sr
-            i1 = i0 + duration_sec * sr
-            strain = f["strain/Strain"][i0:i1]
-        strain = np.nan_to_num(strain, nan=0.0)
-        gw_info = {"detector": det, "utc_start": utc, "sample_rate": sr,
-                   "total_duration": total_dur, "segment_start": start_sec,
-                   "segment_duration": duration_sec, "samples": len(strain)}
-        # bandpass 20–2000 Hz
-        n = len(strain)
-        fft = np.fft.rfft(strain)
-        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
-        fft[(freqs < 20) | (freqs > 2000)] = 0
-        audio = np.fft.irfft(fft, n=n)
-        # normalize
-        peak = np.max(np.abs(audio))
-        if peak > 0:
-            audio = audio * (0.7 / peak)
-        # resample to 48 kHz
-        if sr != 48000:
-            orig_t = np.linspace(0, 1, len(audio))
-            new_len = int(len(audio) * 48000 / sr)
-            new_t = np.linspace(0, 1, new_len)
-            audio = np.interp(new_t, orig_t, audio)
-        # save as mono 48 kHz WAV (Pan handles stereo distribution)
-        import wave as _wave
-        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
-        with _wave.open(gw_wav_path, "w") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(48000)
-            wf.writeframes(pcm.tobytes())
-        gw_loaded = True
-        dur = len(audio) / 48000
-        gw_status = f"{det} | {duration_sec}s segment | {dur:.0f}s @48kHz"
-        log(f"[GW] Ready: {gw_status}")
-    except Exception as e:
-        gw_status = f"Error: {e}"
-        log(f"[GW] Load failed: {e}")
-
-def play_gw():
-    global gw_player, gw_pan_obj, gw_playing
-    if not gw_loaded:
-        return
-    stop_gw()
-    gw_player = SfPlayer(gw_wav_path, speed=1, loop=False, mul=GW_VOL_SIG * MASTER_MUL)
-    gw_pan_obj = Pan(gw_player, pan=GW_PAN_SIG).out()
-    gw_playing = True
-    log(f"[GW] Playing: pan={gw_pan_val:.2f}, vol={gw_vol_val:.2f}")
-
-def stop_gw():
-    global gw_player, gw_pan_obj, gw_playing
-    if gw_player:
-        try:
-            gw_player.stop()
-        except Exception:
-            pass
-    gw_player = None
-    gw_pan_obj = None
-    gw_playing = False
-
-log(f"[GW] {len(gw_files)} HDF5 files found in {GW_DIR}")
 
 # Quick audio self-test: short beep so we know output works
 def _audio_beep():
@@ -1351,23 +1227,6 @@ voice_prev_btn = pygame.Rect(BTN_X, 835, 75, 30)
 voice_next_btn = pygame.Rect(BTN_X + 85, 835, 75, 30)
 # Chord toggle button (NEW - prevents underruns)
 chord_toggle_btn = pygame.Rect(BTN_X, 875, 160, 35)
-
-# --- GW UI elements ---
-GW_X = 900
-GW_Y = 50
-gw_dropdown_rect = pygame.Rect(GW_X, GW_Y + 28, 460, 26)
-gw_load_btn = pygame.Rect(GW_X, GW_Y + 62, 105, 28)
-gw_play_btn = pygame.Rect(GW_X + 115, GW_Y + 62, 105, 28)
-gw_stop_btn = pygame.Rect(GW_X + 230, GW_Y + 62, 105, 28)
-gw_rescan_btn = pygame.Rect(GW_X + 345, GW_Y + 62, 105, 28)
-GW_PAN_SL_Y = GW_Y + 105
-GW_VOL_SL_Y = GW_Y + 145
-GW_SL_W = 400
-GW_SL_H = 18
-GW_SL_X = GW_X + 50
-GW_DROPDOWN_ITEM_H = 22
-GW_DROPDOWN_MAX_VISIBLE = 8
-
 # Ollama response display
 last_ollama_response = ""
 # Recording state
@@ -1545,78 +1404,8 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
         status += "  [AUDIO OFFLINE]"
     screen.blit(small.render(status, True, (200,200,200)), (MARGIN, 20))
     # Show audio backend in top-right
-    backend_info = f"Audio: {AUDIO_BACKEND} 48kHz stereo"
-    screen.blit(small.render(backend_info, True, (160,160,180)), (WIDTH - 280, 20))
-
-    # --- GW Section ---
-    gw_title_color = (120, 200, 255) if gw_loaded else (160, 160, 180)
-    screen.blit(font.render("GRAVITATIONAL WAVES", True, gw_title_color), (GW_X, GW_Y))
-
-    # File dropdown button
-    pygame.draw.rect(screen, (35, 35, 50), gw_dropdown_rect, border_radius=4)
-    pygame.draw.rect(screen, (80, 140, 200), gw_dropdown_rect, width=1, border_radius=4)
-    if gw_selected_idx >= 0 and gw_selected_idx < len(gw_file_names):
-        fname = gw_file_names[gw_selected_idx]
-        # truncate long names
-        if len(fname) > 52:
-            fname = fname[:49] + "..."
-        screen.blit(small.render(fname, True, (220, 220, 240)), (gw_dropdown_rect.x + 6, gw_dropdown_rect.y + 4))
-    else:
-        screen.blit(small.render("No HDF5 files in ~/Downloads", True, (160, 120, 120)), (gw_dropdown_rect.x + 6, gw_dropdown_rect.y + 4))
-    # dropdown arrow
-    arrow = "▼" if not gw_dropdown_open else "▲"
-    screen.blit(small.render(arrow, True, (200, 200, 220)), (gw_dropdown_rect.right - 18, gw_dropdown_rect.y + 4))
-
-    # Buttons: Load, Play, Stop, Rescan
-    for btn, label, color in [
-        (gw_load_btn, "Load", (50, 100, 60)),
-        (gw_play_btn, "▶ Play" if not gw_playing else "▶ Playing", (50, 80, 120) if not gw_playing else (30, 120, 50)),
-        (gw_stop_btn, "■ Stop", (120, 50, 50)),
-        (gw_rescan_btn, "↻ Rescan", (80, 80, 60)),
-    ]:
-        pygame.draw.rect(screen, color, btn, border_radius=4)
-        pygame.draw.rect(screen, tuple(min(c + 60, 255) for c in color), btn, width=1, border_radius=4)
-        screen.blit(small.render(label, True, (220, 220, 220)), (btn.x + 8, btn.y + 6))
-
-    # Pan slider (L ←→ R)
-    screen.blit(small.render("L", True, (180, 180, 200)), (GW_X, GW_PAN_SL_Y + 1))
-    screen.blit(small.render("R", True, (180, 180, 200)), (GW_SL_X + GW_SL_W + 8, GW_PAN_SL_Y + 1))
-    screen.blit(small.render("Pan", True, (140, 180, 220)), (GW_SL_X + GW_SL_W + 28, GW_PAN_SL_Y + 1))
-    pygame.draw.rect(screen, (40, 40, 55), (GW_SL_X, GW_PAN_SL_Y, GW_SL_W, GW_SL_H))
-    # center line
-    pygame.draw.line(screen, (80, 80, 100), (GW_SL_X + GW_SL_W // 2, GW_PAN_SL_Y), (GW_SL_X + GW_SL_W // 2, GW_PAN_SL_Y + GW_SL_H))
-    pan_knob_x = GW_SL_X + int(GW_SL_W * gw_pan_val)
-    pygame.draw.circle(screen, (120, 200, 255), (pan_knob_x, GW_PAN_SL_Y + GW_SL_H // 2), 9)
-
-    # Volume slider
-    screen.blit(small.render("Vol", True, (140, 180, 220)), (GW_X + 10, GW_VOL_SL_Y + 1))
-    screen.blit(small.render(f"{gw_vol_val:.0%}", True, (180, 180, 200)), (GW_SL_X + GW_SL_W + 8, GW_VOL_SL_Y + 1))
-    pygame.draw.rect(screen, (40, 40, 55), (GW_SL_X, GW_VOL_SL_Y, GW_SL_W, GW_SL_H))
-    pygame.draw.rect(screen, (80, 160, 120), (GW_SL_X, GW_VOL_SL_Y, int(GW_SL_W * gw_vol_val), GW_SL_H))
-    vol_knob_x = GW_SL_X + int(GW_SL_W * gw_vol_val)
-    pygame.draw.circle(screen, (120, 255, 160), (vol_knob_x, GW_VOL_SL_Y + GW_SL_H // 2), 9)
-
-    # GW status text
-    screen.blit(small.render(gw_status, True, (160, 200, 180)), (GW_X, GW_VOL_SL_Y + 28))
-
-    # Dropdown overlay (draw last so it's on top)
-    if gw_dropdown_open and gw_file_names:
-        n_visible = min(len(gw_file_names), GW_DROPDOWN_MAX_VISIBLE)
-        dd_h = n_visible * GW_DROPDOWN_ITEM_H + 4
-        dd_rect = pygame.Rect(gw_dropdown_rect.x, gw_dropdown_rect.bottom, gw_dropdown_rect.width, dd_h)
-        pygame.draw.rect(screen, (25, 25, 40), dd_rect)
-        pygame.draw.rect(screen, (80, 140, 200), dd_rect, width=1)
-        for i in range(n_visible):
-            idx = i + gw_scroll_offset
-            if idx >= len(gw_file_names):
-                break
-            item_y = dd_rect.y + 2 + i * GW_DROPDOWN_ITEM_H
-            if idx == gw_selected_idx:
-                pygame.draw.rect(screen, (50, 80, 120), (dd_rect.x + 1, item_y, dd_rect.width - 2, GW_DROPDOWN_ITEM_H))
-            fname = gw_file_names[idx]
-            if len(fname) > 52:
-                fname = fname[:49] + "..."
-            screen.blit(small.render(fname, True, (220, 220, 240)), (dd_rect.x + 6, item_y + 3))
+    backend_info = f"Audio: {AUDIO_BACKEND}"
+    screen.blit(small.render(backend_info, True, (160,160,180)), (WIDTH - 200, 20))
 
     pygame.display.flip()
 
@@ -1636,11 +1425,8 @@ ball_color = (80,160,220)
 ball_radius_base = 60  # base radius; we'll allow up to ~10x visually as requested
 ball_radius = ball_radius_base
 
-# Declare globals we'll modify in event handlers
-global_vars_to_modify = ['ENABLE_RESPONSE_CHORDS', 'tts_current_voice']
-
+# Variables modified in event handlers: ENABLE_RESPONSE_CHORDS, tts_current_voice
 while running:
-    global ENABLE_RESPONSE_CHORDS  # Allow toggling chord generation
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT:
             running = False
@@ -1676,54 +1462,6 @@ while running:
                 input_text += ev.unicode
         elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
             mx,my = ev.pos
-            # --- GW event handling ---
-            # Dropdown open: check item clicks first
-            if gw_dropdown_open and gw_file_names:
-                n_visible = min(len(gw_file_names), GW_DROPDOWN_MAX_VISIBLE)
-                dd_rect = pygame.Rect(gw_dropdown_rect.x, gw_dropdown_rect.bottom,
-                                      gw_dropdown_rect.width, n_visible * GW_DROPDOWN_ITEM_H + 4)
-                if dd_rect.collidepoint(mx, my):
-                    clicked_i = (my - dd_rect.y - 2) // GW_DROPDOWN_ITEM_H + gw_scroll_offset
-                    if 0 <= clicked_i < len(gw_file_names):
-                        gw_selected_idx = clicked_i
-                        log(f"[GW] Selected: {gw_file_names[gw_selected_idx]}")
-                    gw_dropdown_open = False
-                    continue
-                else:
-                    gw_dropdown_open = False
-            # Dropdown toggle
-            if gw_dropdown_rect.collidepoint(mx, my):
-                gw_dropdown_open = not gw_dropdown_open
-                gw_scroll_offset = 0
-                continue
-            # Load button
-            if gw_load_btn.collidepoint(mx, my):
-                if gw_selected_idx >= 0 and gw_selected_idx < len(gw_files):
-                    gw_status = "Loading..."
-                    threading.Thread(target=load_gw_file_thread,
-                                     args=(gw_files[gw_selected_idx],), daemon=True).start()
-                continue
-            # Play button
-            if gw_play_btn.collidepoint(mx, my):
-                play_gw()
-                continue
-            # Stop button
-            if gw_stop_btn.collidepoint(mx, my):
-                stop_gw()
-                log("[GW] Stopped")
-                continue
-            # Rescan button
-            if gw_rescan_btn.collidepoint(mx, my):
-                scan_gw_files()
-                if gw_files and gw_selected_idx < 0:
-                    gw_selected_idx = 0
-                continue
-            # GW Pan slider
-            if GW_SL_X <= mx <= GW_SL_X + GW_SL_W and GW_PAN_SL_Y <= my <= GW_PAN_SL_Y + GW_SL_H:
-                dragging = ("gw_pan", mx)
-            # GW Vol slider
-            if GW_SL_X <= mx <= GW_SL_X + GW_SL_W and GW_VOL_SL_Y <= my <= GW_VOL_SL_Y + GW_SL_H:
-                dragging = ("gw_vol", mx)
             # Audio test button click
             if audio_test_btn.collidepoint(mx,my):
                 log(f"Audio test clicked (backend={AUDIO_BACKEND})")
@@ -1784,10 +1522,6 @@ while running:
                     dragging = ("sem", mx)
                 elif S3_Y <= my <= S3_Y + SL_H:
                     dragging = ("proc", mx)
-        elif ev.type == pygame.MOUSEWHEEL and gw_dropdown_open:
-            # scroll the GW dropdown
-            max_offset = max(0, len(gw_file_names) - GW_DROPDOWN_MAX_VISIBLE)
-            gw_scroll_offset = max(0, min(max_offset, gw_scroll_offset - ev.y))
         elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
             dragging = None
         elif ev.type == pygame.MOUSEMOTION and dragging:
@@ -1809,12 +1543,6 @@ while running:
             elif name == "proc":
                 proc_val = rel
                 PROCESS_MUL.time = 0.08; PROCESS_MUL.setValue(scaled_val)
-            elif name == "gw_pan":
-                gw_pan_val = rel
-                GW_PAN_SIG.setValue(rel)
-            elif name == "gw_vol":
-                gw_vol_val = rel
-                GW_VOL_SIG.setValue(rel * SLIDER_MAX)
 
     # periodic CPU poll
     if PSUTIL:
