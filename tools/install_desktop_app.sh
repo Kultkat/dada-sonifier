@@ -19,7 +19,7 @@ fi
 # 2) The app: start the sonifier in the background unless it is already running
 SCRIPT=$(cat <<EOF
 on run
-  set alreadyRunning to (do shell script "pgrep -f generate_sound.py >/dev/null && echo yes || echo no")
+  set alreadyRunning to (do shell script "pgrep -f [g]enerate_sound.py >/dev/null && echo yes || echo no")
   if alreadyRunning is "no" then
     do shell script "cd " & quoted form of "$DIR" & " && nohup ./run.sh > /dev/null 2>&1 &"
   end if
