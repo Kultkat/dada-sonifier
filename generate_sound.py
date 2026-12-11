@@ -104,7 +104,8 @@ ENABLE_RESPONSE_CHORDS = True  # ENABLED - LLM responses generate sound (may hav
 # SPEAK INPUT: say what the user typed, right away, in its own voice (button "Speak input")
 SPEAK_INPUT = os.environ.get("DADA_SPEAK_INPUT", "1") != "0"
 # Voice effect amount: 0 = dry, 1 = default (clear), 2 = wild
-VOICE_FX = float(os.environ.get("DADA_VOICE_FX", "1"))
+VOICE_FX = float(os.environ.get("DADA_VOICE_FX", "1"))   # FX slider: 0 dry .. 2 wild
+LAST_FX = [[]]   # effects the last spoken phrase switched on (shown next to the FX slider)
 tts_lock = threading.Lock()   # one speech rendering at a time (user voice + model voice)
 log(f"Response Chord Generation: {'ENABLED' if ENABLE_RESPONSE_CHORDS else 'DISABLED (no underruns)'}")
 # TTS: Enable lightweight pyttsx3 for Ollama responses only (whisper mode)
@@ -602,13 +603,13 @@ def play_percussive_hit(kind="kick", pan=None, loud=0.12):
     if kind in ("kick","bass","boom"):
         sine = Sine(freq=random.uniform(42,80), mul=loud) * env
         noise = Biquad(Noise(mul=loud*0.5), freq=random.uniform(120,320), q=0.6) * env * 0.6
-        src = (sine + noise) * PROCESS_MUL * MASTER_MUL
+        src = (sine + noise) * SEMANTIC_MUL * MASTER_MUL
     elif kind in ("snare","clap"):
         noise = Biquad(Noise(mul=loud*0.9), freq=random.uniform(2000,4500), q=0.7) * env
         ton = Sine(freq=random.uniform(200,420), mul=loud*0.18) * env
-        src = (noise + ton) * PROCESS_MUL * MASTER_MUL
+        src = (noise + ton) * SEMANTIC_MUL * MASTER_MUL
     else:
-        src = FM(carrier=random.uniform(120,520), ratio=random.uniform(1.5,3.0), index=random.uniform(2,6), mul=loud) * env * PROCESS_MUL * MASTER_MUL
+        src = FM(carrier=random.uniform(120,520), ratio=random.uniform(1.5,3.0), index=random.uniform(2,6), mul=loud) * env * SEMANTIC_MUL * MASTER_MUL
     if pan is None: pan = random.random()
     Pan(src, pan=pan).out()
     _active.append({"voices":[src], "env": env, "end_time": time.time()+1.0})
@@ -631,7 +632,9 @@ def choose_intervals():
     if r < 0.85: return [0,4,7,11]     # maj7 (4 notes)
     return [0,3,7,10]                  # min7 (4 notes)
 
-def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, tempo_scale=1.0):
+def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, tempo_scale=1.0, layer=None):
+    """layer: SEMANTIC_MUL for your words (default), PROCESS_MUL for the model's words."""
+    layer = SEMANTIC_MUL if layer is None else layer
     prune_active(); ensure_capacity()
     
     # FULL POLYPHONIC VERSION WITH EFFECTS - restored for rich sound
@@ -661,25 +664,25 @@ def build_and_play_chord(word, color="neutral", octave_hint=0, micro=False, temp
             # 1. Plucky string - bright attack
             pluck = Blit(freq=sig*random.uniform(0.99,1.01), harms=random.randint(6,12), mul=0.04)
             pad = Sine(freq=sig*0.5, mul=0.02)
-            src = (pluck + pad) * env * SEMANTIC_MUL * MASTER_MUL
+            src = (pluck + pad) * env * layer * MASTER_MUL
         elif r < 0.33:
             # 2. Soft pad - smooth sustain
             s1 = Sine(freq=sig, mul=0.025)
             s2 = Sine(freq=sig*1.01, mul=0.025)  # Slight detune for width
-            src = (s1 + s2) * env * SEMANTIC_MUL * MASTER_MUL
+            src = (s1 + s2) * env * layer * MASTER_MUL
         elif r < 0.50:
             # 3. Filtered noise texture - atmospheric
             n1 = Biquad(Noise(mul=0.04), freq=sig*random.uniform(1.5,3.0), q=2.5)
-            src = n1 * env * SEMANTIC_MUL * MASTER_MUL
+            src = n1 * env * layer * MASTER_MUL
         elif r < 0.66:
             # 4. Bright FM bell - metallic
-            src = FM(carrier=sig, ratio=random.uniform(2.1,3.8), index=random.uniform(4.0,8.0), mul=0.045) * env * SEMANTIC_MUL * MASTER_MUL
+            src = FM(carrier=sig, ratio=random.uniform(2.1,3.8), index=random.uniform(4.0,8.0), mul=0.045) * env * layer * MASTER_MUL
         elif r < 0.83:
             # 5. Dark FM bass - growling
-            src = FM(carrier=sig*0.5, ratio=random.uniform(0.5,1.5), index=random.uniform(2.0,5.0), mul=0.05) * env * SEMANTIC_MUL * MASTER_MUL
+            src = FM(carrier=sig*0.5, ratio=random.uniform(0.5,1.5), index=random.uniform(2.0,5.0), mul=0.05) * env * layer * MASTER_MUL
         else:
             # 6. Detuned supersaw - thick analog
-            src = SuperSaw(freq=sig, detune=random.uniform(0.15,0.45), bal=0.5, mul=0.035) * env * SEMANTIC_MUL * MASTER_MUL
+            src = SuperSaw(freq=sig, detune=random.uniform(0.15,0.45), bal=0.5, mul=0.035) * env * layer * MASTER_MUL
         panpos = random.random()
         out = Pan(src, pan=panpos).out()
         # Send to the SHARED echo/reverb (only while the chord sounds, see _update_fx_bus)
@@ -798,7 +801,8 @@ def sonify_model_response(resp_text):
         color = "neutral"
         
         # Build and play chord for this word (will layer)
-        build_and_play_chord(word, color=color, octave_hint=octave_hint, micro=False, tempo_scale=1.3)
+        build_and_play_chord(word, color=color, octave_hint=octave_hint, micro=False, tempo_scale=1.3,
+                             layer=PROCESS_MUL)
         
         # Very long delay between words to prevent buffer underruns and ticking
         time.sleep(1.2)  # Increased from 0.8s - gives plenty of time for audio processing
@@ -877,7 +881,9 @@ def speak_user_input(text):
         log(f"[INPUT-VOICE] {INPUT_VOICE_NAME}: '{text[:60]}'")
         if synthesize_tts_to_wav(text, wav, rate=150, voice_idx=INPUT_VOICE_ID):
             # light reverb only: the letter effects are reserved for the model's voice
-            play_tts_wav_via_pyo(wav, route_through_fx=True, text_effects={})
+            # your own phrase gets the effects its vowels ask for (see the FX slider)
+            play_tts_wav_via_pyo(wav, route_through_fx=True,
+                                 text_effects=analyze_text_for_effects(text))
         if os.path.exists(wav):
             os.remove(wav)
     except Exception as e:
@@ -913,6 +919,7 @@ def play_tts_wav_via_pyo(filepath, route_through_fx=True, text_effects=None):
         log(f"[TTS] WAV file duration: {dur:.2f}s")
         
         fx = text_effects or {}
+        LAST_FX[0] = [k for k in ('echo', 'reverb', 'vibrato', 'pitch_shift') if fx.get(k)]
         amt = VOICE_FX            # 0 = dry, 1 = default (clear), 2 = wild  (DADA_VOICE_FX)
         # A -> vibrato: gently wobble the playback speed
         speed = Sine(freq=5.5, mul=0.01 * amt, add=1.0) if fx.get('vibrato') and amt > 0 else 1.0
@@ -1154,7 +1161,8 @@ def sonify_thinking(thinking_text):
     picked = words[::step][:16]
     log(f"[Thinking] Murmuring {len(picked)} of {len(words)} reasoning words")
     for w in picked:
-        build_and_play_chord(w, color="cold", octave_hint=-1, micro=True, tempo_scale=3.5)
+        build_and_play_chord(w, color="cold", octave_hint=-1, micro=True, tempo_scale=3.5,
+                             layer=PROCESS_MUL)
         time.sleep(0.35)
 
 class _WaitingTension:
@@ -1224,7 +1232,7 @@ def semantic_sonify(text, hop=0, from_peer=None):
             p_env = Fader(fadein=0.004, fadeout=0.08, dur=0.09).play()
             for i in range(min(4, max(1, int(len(tok)/2)))):
                 blip = FM(carrier=random.uniform(180,900), ratio=random.uniform(1.5,3.5), index=random.uniform(3,9), mul=0.02) * p_env
-                blip_out = Pan(blip * PROCESS_MUL * MASTER_MUL, pan=random.random()).out()
+                blip_out = Pan(blip * SEMANTIC_MUL * MASTER_MUL, pan=random.random()).out()
                 _active.append({"voices":[blip, blip_out], "env": p_env, "end_time": time.time() + 0.8})
                 time.sleep(0.03)
         build_and_play_chord(tok, color=info.get("color","neutral"), octave_hint=(1 if info.get("octave")=="high" else (-1 if info.get("octave")=="low" else 0)), micro=micro, tempo_scale=tempo_scale)
@@ -1425,8 +1433,15 @@ def _on_net_turn(text, sender, sender_model, hop, direct=False):
     global last_net_event
     last_net_event = f"◀ {'ping' if direct else 'turn'} from {sender}"
     def work():
-        with _net_turn_lock:
+        # A ping typed by a person always waits its turn. A conversation turn that
+        # arrives while we are busy is skipped: the chains merge instead of piling up.
+        if not _net_turn_lock.acquire(blocking=direct):
+            log(f"[NET] busy - skipped a turn from {sender}")
+            return
+        try:
             semantic_sonify(text, hop=hop, from_peer=None if direct else sender)
+        finally:
+            _net_turn_lock.release()
     threading.Thread(target=work, daemon=True).start()
 
 def net_pass_on(text, hop):
@@ -1441,7 +1456,7 @@ def net_pass_on(text, hop):
 try:
     import dada_net
     NET = dada_net.DadaNet(_on_net_turn, model=LLM_TALK_MODEL, log=log)
-    NET.set_enabled(os.environ.get("DADA_NET", "0") == "1")
+    NET.set_enabled(os.environ.get("DADA_NET", "1") == "1")
 except Exception as e:
     NET = None
     log(f"✗ [NET] network not available: {e}")
@@ -1462,6 +1477,8 @@ small = pygame.font.SysFont(UI_FONTS, 16)  # Also increased
 # MIXER SLIDER LAYOUT - adjusted for bigger window (1400x900)
 SL_W = 800; SL_H = 25; MARGIN = 50  # Wider sliders
 S1_Y = 700; S2_Y = 760; S3_Y = 820; S4_Y = 640  # voice slider (TTS disabled)
+# The VOICE row holds two sliders: volume (left) and amount of voice FX (right)
+VOL_W = 380; FX_X = MARGIN + 420; FX_W = SL_W - 420; FX_MAX = 2.0
 KNOB_R = 12  # Bigger knobs
 
 # text input box - WIDER
@@ -1634,9 +1651,17 @@ def draw_ui(ball_radius, ball_color, cpu_pct, scene_label):
     # draw sliders
     # Voice slider
     screen.blit(font.render("VOICE (TTS) Vol", True, (230,230,230)), (MARGIN, S4_Y - 24))
-    pygame.draw.rect(screen, (45,45,55), (MARGIN, S4_Y, SL_W, SL_H))
-    pygame.draw.rect(screen, (140,200,240), (MARGIN, S4_Y, int(SL_W*voice_val), SL_H))
-    pygame.draw.circle(screen, (240,240,240), (MARGIN + int(SL_W*voice_val), S4_Y + SL_H//2), KNOB_R)
+    pygame.draw.rect(screen, (45,45,55), (MARGIN, S4_Y, VOL_W, SL_H))
+    pygame.draw.rect(screen, (140,200,240), (MARGIN, S4_Y, int(VOL_W*voice_val), SL_H))
+    pygame.draw.circle(screen, (240,240,240), (MARGIN + int(VOL_W*voice_val), S4_Y + SL_H//2), KNOB_R)
+    # Voice FX amount; the vowels of the phrase decide WHICH effects (E O A I)
+    names = {'echo': 'E echo', 'reverb': 'O reverb', 'vibrato': 'A vibrato', 'pitch_shift': 'I ghost'}
+    on = " · ".join(names[k] for k in LAST_FX[0]) or "clear (no vowel effects)"
+    screen.blit(font.render(f"VOICE FX {VOICE_FX:.1f}  –  {on}", True, (190,160,255)), (FX_X, S4_Y - 24))
+    fx_rel = VOICE_FX / FX_MAX
+    pygame.draw.rect(screen, (45,45,55), (FX_X, S4_Y, FX_W, SL_H))
+    pygame.draw.rect(screen, (190,160,255), (FX_X, S4_Y, int(FX_W*fx_rel), SL_H))
+    pygame.draw.circle(screen, (240,240,240), (FX_X + int(FX_W*fx_rel), S4_Y + SL_H//2), KNOB_R)
 
     # MIXER: DRONE slider (background ambient layer) - ORANGE/YELLOW
     screen.blit(font.render("BACKGROUND DRONE (ambient)", True, (255,180,0)), (MARGIN, S1_Y - 28))
@@ -1851,8 +1876,10 @@ while running:
             # check which slider clicked
             if MARGIN <= mx <= MARGIN + SL_W:
                 # voice slider
-                if S4_Y <= my <= S4_Y + SL_H:
+                if S4_Y <= my <= S4_Y + SL_H and mx <= MARGIN + VOL_W:
                     dragging = ("voice", mx)
+                elif S4_Y <= my <= S4_Y + SL_H and mx >= FX_X:
+                    dragging = ("fx", mx)
                 elif S1_Y <= my <= S1_Y + SL_H:
                     dragging = ("drone", mx)
                 elif S2_Y <= my <= S2_Y + SL_H:
@@ -1864,13 +1891,20 @@ while running:
         elif ev.type == pygame.MOUSEMOTION and dragging:
             name = dragging[0]
             mx,my = ev.pos
-            rel = (mx - MARGIN) / float(SL_W)
+            if name == "voice":
+                rel = (mx - MARGIN) / float(VOL_W)
+            elif name == "fx":
+                rel = (mx - FX_X) / float(FX_W)
+            else:
+                rel = (mx - MARGIN) / float(SL_W)
             rel = max(0.0, min(1.0, rel))
             # Scale slider position (0-1) to volume range (0-1.5)
             scaled_val = rel * SLIDER_MAX
             if name == "voice":
                 voice_val = rel
                 VOICE_MUL.time = 0.08; VOICE_MUL.setValue(scaled_val)
+            elif name == "fx":
+                VOICE_FX = round(rel * FX_MAX, 2)   # used by the next spoken phrase
             elif name == "drone":
                 drone_val = rel
                 DRONE_MUL.time = 0.08; DRONE_MUL.setValue(scaled_val)

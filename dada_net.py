@@ -9,7 +9,8 @@ How it works
 - A reply is passed to ONE other computer: the next one in a ring sorted by
   name. That computer answers and passes it on, so a single conversation
   travels around the room instead of everyone answering everyone.
-- Every conversation carries a hop counter and stops after MAX_HOPS turns.
+- The next speaker is picked at random among the other computers.
+- Conversations go on forever (DADA_NET_HOPS=0) or stop after that many turns.
 - A computer with the network switched off is skipped by the others.
 
 Settings (environment variables)
@@ -17,18 +18,19 @@ Settings (environment variables)
   DADA_NET_PORT    UDP port (default 47474) - all computers must use the same
   DADA_NET_PEERS   extra addresses to send to, e.g. "192.168.1.5,192.168.1.6"
                    (only needed if a network blocks broadcasts)
-  DADA_NET_HOPS    turns per conversation before it stops (default 12)
+  DADA_NET_HOPS    turns per conversation before it stops (default 0 = endless)
 """
 
 import json
 import os
+import random
 import socket
 import threading
 import time
 import uuid
 
 PORT = int(os.environ.get("DADA_NET_PORT", "47474"))
-MAX_HOPS = int(os.environ.get("DADA_NET_HOPS", "12"))
+MAX_HOPS = int(os.environ.get("DADA_NET_HOPS", "0"))   # 0 = endless
 HELLO_EVERY = 3.0      # seconds between "I'm here" messages
 PEER_TIMEOUT = 10.0    # a peer not heard from for this long is gone
 
@@ -59,6 +61,7 @@ class DadaNet:
         self.last_from = ""             # for the UI
         self._seen_msgs = []            # recent message ids (a broadcast can arrive twice)
         self._lock = threading.Lock()
+        self.send_error = ""            # e.g. macOS "Local Network" access not allowed yet
         self.ip = _local_ip()
         self.targets = ["255.255.255.255"]
         if self.ip.count(".") == 3 and not self.ip.startswith("127."):
@@ -78,11 +81,19 @@ class DadaNet:
     # ---- sending -----------------------------------------------------------
     def _send(self, msg):
         data = json.dumps(msg).encode("utf-8")
+        ok, err = False, ""
         for t in self.targets:
             try:
                 self.sock.sendto(data, (t, PORT))
-            except OSError:
-                pass
+                ok = True
+            except OSError as e:
+                err = e.strerror or str(e)
+        if not ok and err != self.send_error:
+            self.log(f"[NET] cannot send ({err}) - on macOS allow 'Local Network' for this app "
+                     "in System Settings > Privacy & Security > Local Network")
+        if ok and self.send_error:
+            self.log("[NET] sending works again")
+        self.send_error = "" if ok else err
 
     def _hello_loop(self):
         while True:
@@ -122,18 +133,17 @@ class DadaNet:
         return name
 
     def next_peer(self):
-        """The next computer after us in the ring (sorted by name, then id)."""
+        """Who speaks next: one of the other computers, chosen at random."""
         peers = self.active_peers()
         if not peers:
             return None
-        ring = sorted([(p["name"], pid) for pid, p in peers.items()] + [(self.name, self.id)])
-        i = ring.index((self.name, self.id))
-        return ring[(i + 1) % len(ring)][1]
+        return random.choice(sorted(peers))
 
     def pass_turn(self, text, hop):
         """Send our reply to the next computer. Returns its name, or None."""
-        if not self.enabled or hop >= MAX_HOPS or not text.strip():
-            if self.enabled and hop >= MAX_HOPS:
+        ended = MAX_HOPS > 0 and hop >= MAX_HOPS
+        if not self.enabled or ended or not text.strip():
+            if self.enabled and ended:
                 self.log(f"[NET] conversation ended after {hop} turns")
             return None
         to = self.next_peer()
@@ -143,7 +153,7 @@ class DadaNet:
         self._send({"type": "turn", "id": self.id, "name": self.name, "model": self.model,
                     "to": to, "text": text[:600], "hop": hop + 1, "msg": msg_id})
         name = self.peers.get(to, {}).get("name", "?")
-        self.log(f"[NET] -> {name} (turn {hop + 1}/{MAX_HOPS}): {text[:60]}")
+        self.log(f"[NET] -> {name} (turn {hop + 1}{'/' + str(MAX_HOPS) if MAX_HOPS else ''}): {text[:60]}")
         return name
 
     # ---- receiving ---------------------------------------------------------
@@ -158,6 +168,10 @@ class DadaNet:
             if not sender or sender == self.id:
                 continue
             with self._lock:
+                # a computer that restarted comes back with a new id: forget its old entry
+                for pid in [pid for pid, p in self.peers.items()
+                            if pid != sender and p["name"] == msg.get("name") and p["ip"] == ip]:
+                    del self.peers[pid]
                 self.peers[sender] = {"name": msg.get("name", "?"), "model": msg.get("model", ""),
                                       "ip": ip, "seen": time.time(),
                                       "on": msg.get("on", True) if msg.get("type") == "hello"
@@ -180,6 +194,8 @@ class DadaNet:
                 self.log(f"[NET] turn handler failed: {e}")
 
     def status(self):
+        if self.send_error:
+            return f"Network: cannot send ({self.send_error}) - allow Local Network access"
         n = len(self.active_peers())
         if not self.enabled:
             return f"Network OFF  ({n} peer{'s' if n != 1 else ''} on)"
