@@ -132,8 +132,10 @@ class DadaNet:
             except OSError as e:
                 err = e.strerror or str(e)
         if not ok and err != self.send_error:
-            self.log(f"[NET] cannot send ({err}) - on macOS allow 'Local Network' for this app "
-                     "in System Settings > Privacy & Security > Local Network")
+            hint = ("no network right now (switching Wi-Fi?)" if "unreachable" in err.lower()
+                    else "on macOS allow 'Local Network' for this app in System Settings > "
+                         "Privacy & Security > Local Network")
+            self.log(f"[NET] cannot send ({err}) - {hint}")
         if ok and self.send_error:
             self.log("[NET] sending works again")
         self.send_error = "" if ok else err
