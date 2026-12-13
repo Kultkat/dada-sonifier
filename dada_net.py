@@ -6,6 +6,9 @@ Works over Wi-Fi or an Ethernet/Thunderbolt cable (same code), stdlib only.
 How it works
 - Every sonifier broadcasts a small "hello" every few seconds on UDP port
   47474, so computers find each other automatically (no IP addresses to type).
+  It uses the real broadcast address of every network it is on (home Wi-Fi,
+  phone hotspot, cable ...) and checks again every 10 s, so switching networks
+  while it runs is fine. Once a computer is known, it is also sent to directly.
 - A reply is passed to ONE other computer: the next one in a ring sorted by
   name. That computer answers and passes it on, so a single conversation
   travels around the room instead of everyone answering everyone.
@@ -16,7 +19,7 @@ How it works
 Settings (environment variables)
   DADA_NAME        name shown to the others (default: the Mac's host name)
   DADA_NET_PORT    UDP port (default 47474) - all computers must use the same
-  DADA_NET_PEERS   extra addresses to send to, e.g. "192.168.1.5,192.168.1.6"
+  DADA_NET_PEERS   extra addresses or names to send to, e.g. "172.20.10.4,m4-1.local"
                    (only needed if a network blocks broadcasts)
   DADA_NET_HOPS    turns per conversation before it stops (default 0 = endless)
 """
@@ -24,7 +27,9 @@ Settings (environment variables)
 import json
 import os
 import random
+import re
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -35,16 +40,37 @@ HELLO_EVERY = 3.0      # seconds between "I'm here" messages
 PEER_TIMEOUT = 10.0    # a peer not heard from for this long is gone
 
 
-def _local_ip():
-    """The address this Mac uses on the local network (no packet is sent)."""
+REFRESH_EVERY = 10.0   # seconds between checks of our own network addresses
+
+
+def _interfaces():
+    """[(ip, broadcast)] of every active IPv4 network (Wi-Fi, hotspot, cable).
+    Read from ifconfig, so a phone hotspot's small subnet gets the right broadcast."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("192.168.1.1", 9))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except OSError:
-        return "127.0.0.1"
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for m in re.finditer(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)[^\n]*?(?:broadcast|Bcast:)\s*(\d+\.\d+\.\d+\.\d+)", out):
+        if not m.group(1).startswith("127."):
+            found.append((m.group(1), m.group(2)))
+    return found
+
+
+def _local_ip():
+    """The address this computer uses on the network (no packet is sent)."""
+    for probe in ("8.8.8.8", "192.168.1.1", "172.20.10.1", "10.0.0.1"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe, 9))
+            ip = s.getsockname()[0]
+            s.close()
+            if not ip.startswith("0."):
+                return ip
+        except OSError:
+            pass
+    ifs = _interfaces()
+    return ifs[0][0] if ifs else "127.0.0.1"
 
 
 class DadaNet:
@@ -62,11 +88,9 @@ class DadaNet:
         self._seen_msgs = []            # recent message ids (a broadcast can arrive twice)
         self._lock = threading.Lock()
         self.send_error = ""            # e.g. macOS "Local Network" access not allowed yet
-        self.ip = _local_ip()
-        self.targets = ["255.255.255.255"]
-        if self.ip.count(".") == 3 and not self.ip.startswith("127."):
-            self.targets.append(self.ip.rsplit(".", 1)[0] + ".255")   # subnet broadcast (/24)
-        self.targets += [p.strip() for p in os.environ.get("DADA_NET_PEERS", "").split(",") if p.strip()]
+        self.extra = [p.strip() for p in os.environ.get("DADA_NET_PEERS", "").split(",") if p.strip()]
+        self.ip, self.targets = "127.0.0.1", ["255.255.255.255"]
+        self._refresh_targets(first=True)
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -79,10 +103,29 @@ class DadaNet:
         self.log(f"[NET] ready as '{self.name}' ({self.ip}), UDP port {PORT}, network OFF")
 
     # ---- sending -----------------------------------------------------------
+    def _refresh_targets(self, first=False):
+        """Find our address and broadcast addresses again (the network may have changed)."""
+        ifs = _interfaces()
+        ip = _local_ip()
+        targets = ["255.255.255.255"] + [b for _, b in ifs]
+        if not ifs and ip.count(".") == 3 and not ip.startswith("127."):
+            targets.append(ip.rsplit(".", 1)[0] + ".255")              # fallback guess (/24)
+        for p in self.extra:                                           # names like m4-1.local
+            try:
+                targets.append(socket.gethostbyname(p))
+            except OSError:
+                pass
+        targets = list(dict.fromkeys(targets))                         # no duplicates
+        if not first and ip != self.ip:
+            self.log(f"[NET] network changed: now {ip} (was {self.ip})")
+        self.ip, self.targets = ip, targets
+
     def _send(self, msg):
         data = json.dumps(msg).encode("utf-8")
         ok, err = False, ""
-        for t in self.targets:
+        with self._lock:                       # known computers also get it directly
+            direct = [p["ip"] for p in self.peers.values()]
+        for t in list(dict.fromkeys(self.targets + direct)):
             try:
                 self.sock.sendto(data, (t, PORT))
                 ok = True
@@ -96,7 +139,11 @@ class DadaNet:
         self.send_error = "" if ok else err
 
     def _hello_loop(self):
+        last_refresh = time.time()
         while True:
+            if time.time() - last_refresh > REFRESH_EVERY:
+                self._refresh_targets()
+                last_refresh = time.time()
             self._send({"type": "hello", "id": self.id, "name": self.name,
                         "model": self.model, "on": self.enabled})
             time.sleep(HELLO_EVERY)
@@ -199,5 +246,5 @@ class DadaNet:
         n = len(self.active_peers())
         if not self.enabled:
             return f"Network OFF  ({n} peer{'s' if n != 1 else ''} on)"
-        s = f"Network ON · {n} peer{'s' if n != 1 else ''}"
+        s = f"Network ON · me {self.ip} · {n} peer{'s' if n != 1 else ''}"
         return s + (f" · last from {self.last_from}" if self.last_from else "")
